@@ -683,9 +683,26 @@ function normalizeSelectionProjects(rawProjects, equipment, packs = []) {
       }))
       .filter((item) => item.packId && (validPackIds.size === 0 || validPackIds.has(item.packId)));
 
+    const sourceEstimateId = String(project?.sourceEstimateId ?? "").trim();
+    const storedSourceQuantities = project?.sourceEstimateQuantities && typeof project.sourceEstimateQuantities === "object"
+      ? Object.entries(project.sourceEstimateQuantities).reduce((result, [equipId, qty]) => {
+        const normalizedEquipId = toPositiveInt(equipId, 0);
+        if (normalizedEquipId > 0 && (validEquipIds.size === 0 || validEquipIds.has(normalizedEquipId))) {
+          result[normalizedEquipId] = toPositiveInt(qty, 0);
+        }
+        return result;
+      }, {})
+      : {};
+    const sourceEstimateQuantities = sourceEstimateId && Object.keys(storedSourceQuantities).length === 0
+      ? Object.fromEntries(items.map((item) => [item.equipId, item.qty]))
+      : storedSourceQuantities;
+
     return {
       id: String(project?.id ?? `project-${Date.now()}-${index}`),
       name: String(project?.name ?? "").trim() || `現場${index + 1}`,
+      sourceEstimateId,
+      sourceEstimateName: String(project?.sourceEstimateName ?? "").trim(),
+      sourceEstimateQuantities,
       items,
       packItems,
     };
@@ -760,8 +777,8 @@ const state = {
   editingPackId: null,
   editingExtraFeeTemplateId: null,
   estimateSectionOpen: {
-    packages: true,
-    extras: true,
+    packages: false,
+    extras: false,
   },
   showCheckoutModal: false,
   showPriceCalcModal: false,
@@ -780,6 +797,11 @@ const state = {
   filterOwnership: "",
   addForm: createAddForm(),
   packForm: createPackForm(),
+  packFilterKeyword: "",
+  packFilterManufacturer: "",
+  packFilterGenre: "",
+  packFilterType: "",
+  packFilterOwnership: "",
   extraFeeForm: createExtraFeeForm(),
   checkoutForm: null,
   checkoutProjectId: null,
@@ -2346,11 +2368,11 @@ function getEstimateRemainingStock(projectId, equipId) {
     return 0;
   }
 
-  return Math.max(0, item.stock - getEstimateRequiredQty(projectId, equipId));
+  return item.stock - getEstimateRequiredQty(projectId, equipId);
 }
 
 function canAddEstimateSelection(projectId, equipId) {
-  return getEstimateRemainingStock(projectId, equipId) > 0;
+  return Boolean(getEstimateProject(projectId) && getEquipment(equipId));
 }
 
 function canAddEstimatePackSelection(projectId, packId) {
@@ -2360,16 +2382,7 @@ function canAddEstimatePackSelection(projectId, packId) {
     return false;
   }
 
-  const requiredMap = new Map();
-  (pack.items || []).forEach((item) => {
-    requiredMap.set(item.equipId, (requiredMap.get(item.equipId) ?? 0) + item.qty);
-  });
-
-  if (requiredMap.size === 0) {
-    return true;
-  }
-
-  return Array.from(requiredMap.entries()).every(([equipId, qty]) => getEstimateRemainingStock(projectId, equipId) >= qty);
+  return true;
 }
 
 function getSelectedQty(equipId) {
@@ -2392,6 +2405,60 @@ function getReservedSelectionQty(equipId) {
   return state.selectionProjects.reduce(
     (sum, project) => sum + getProjectSelectedQty(project.id, equipId),
     0
+  );
+}
+
+function getSelectionStockIssues(project) {
+  if (!project) {
+    return [];
+  }
+
+  return (project.items || []).map((selection) => {
+    const item = getEquipment(selection.equipId);
+    if (!item) {
+      return null;
+    }
+    // プランニング中の選定同士では在庫を仮押さえしない。
+    // 実際に持ち出し確定された数量だけを差し引いて確定可否を判定する。
+    const availableForProject = Math.max(
+      0,
+      item.stock - getCheckedOutQty(item.id)
+    );
+    const shortfall = Math.max(0, selection.qty - availableForProject);
+    return shortfall > 0 ? { item, requestedQty: selection.qty, availableQty: availableForProject, shortfall } : null;
+  }).filter(Boolean);
+}
+
+function getEstimateStockIssues(project) {
+  if (!project) {
+    return [];
+  }
+
+  return state.equipment.map((item) => {
+    const requestedQty = getEstimateRequiredQty(project.id, item.id);
+    if (requestedQty <= 0) {
+      return null;
+    }
+    const availableQty = Math.max(0, item.stock - getCheckedOutQty(item.id) - getReservedSelectionQty(item.id));
+    const shortfall = Math.max(0, requestedQty - availableQty);
+    return shortfall > 0 ? { item, requestedQty, availableQty, shortfall } : null;
+  }).filter(Boolean);
+}
+
+function confirmEstimateLinkedReduction(project, equipId, removingAll = false) {
+  if (!project?.sourceEstimateId) {
+    return true;
+  }
+  const estimateQty = toPositiveInt(project.sourceEstimateQuantities?.[equipId], 0);
+  const currentQty = getProjectSelectedQty(project.id, equipId);
+  const nextQty = removingAll ? 0 : Math.max(0, currentQty - 1);
+  if (nextQty >= estimateQty) {
+    return true;
+  }
+  const item = getEquipment(equipId);
+  const actionLabel = removingAll ? "選定から外す" : "数量を減らす";
+  return window.confirm(
+    `この現場は見積もり「${project.sourceEstimateName || project.name}」から作成されています。\n${item?.name || "機材"} を${actionLabel}と、見積数量 ${estimateQty} より少なくなります。続けますか？`
   );
 }
 
@@ -2455,6 +2522,9 @@ function createSelectionProject(name = "") {
   return {
     id: `project-${Date.now()}-${Math.random().toString(16).slice(2)}`,
     name: String(name || "").trim() || getNextSelectionProjectName(),
+    sourceEstimateId: "",
+    sourceEstimateName: "",
+    sourceEstimateQuantities: {},
     items: [],
     packItems: [],
   };
@@ -2630,7 +2700,19 @@ function convertEstimateToSelection(projectId) {
     });
   });
 
+  const overStockItems = Array.from(merged.entries()).map(([equipId, qty]) => {
+    const item = getEquipment(equipId);
+    return item && qty > item.stock ? { item, qty } : null;
+  }).filter(Boolean);
+  if (overStockItems.length > 0) {
+    window.alert(`一現場で登録総数を超える機材は選定できません。\n${overStockItems.map(({ item, qty }) => `${item.name}：見積 ${qty} / 総数 ${item.stock}`).join("\n")}\n見積数量を総数以下に調整してから転用してください。`);
+    return;
+  }
+
   const project = createSelectionProject(`${estimate.name}`);
+  project.sourceEstimateId = estimate.id;
+  project.sourceEstimateName = estimate.name;
+  project.sourceEstimateQuantities = Object.fromEntries(merged.entries());
   project.items = Array.from(merged.entries()).map(([equipId, qty]) => ({
     id: `selection-${Date.now()}-${equipId}`,
     equipId,
@@ -2940,6 +3022,26 @@ function getFilteredEquipment() {
   return getEquipmentByFilters();
 }
 
+function getPackFilteredEquipment() {
+  const filters = {
+    keyword: state.packFilterKeyword.trim().toLowerCase(),
+    manufacturer: state.packFilterManufacturer,
+    genre: state.packFilterGenre,
+    type: state.packFilterType,
+    ownership: state.packFilterOwnership,
+  };
+  return state.equipment.filter((item) => matchesEquipmentFilters(item, filters));
+}
+
+function clearPackFilters() {
+  state.packFilterKeyword = "";
+  state.packFilterManufacturer = "";
+  state.packFilterGenre = "";
+  state.packFilterType = "";
+  state.packFilterOwnership = "";
+  render();
+}
+
 function groupHistory() {
   return groupHistoryEntries(state.history);
 }
@@ -3011,12 +3113,16 @@ function setTab(tab) {
 
 function addSelection(equipId) {
   const id = Number(equipId);
-  if (getAvailable(id) <= 0) {
+  const equipment = getEquipment(id);
+  if (!equipment) {
     return;
   }
 
   const project = ensureActiveSelectionProject();
   const existing = project.items.find((item) => item.equipId === id);
+  if ((existing?.qty ?? 0) >= equipment.stock) {
+    return;
+  }
   if (existing) {
     existing.qty += 1;
   } else {
@@ -3035,6 +3141,10 @@ function removeSelectionUnit(equipId) {
     return;
   }
 
+  if (!confirmEstimateLinkedReduction(project, id, item.qty <= 1)) {
+    return;
+  }
+
   if (item.qty <= 1) {
     project.items = project.items.filter((selection) => selection.equipId !== id);
   } else {
@@ -3049,6 +3159,9 @@ function removeSelectionAll(equipId) {
   const id = Number(equipId);
   const project = getActiveSelectionProject();
   if (!project) {
+    return;
+  }
+  if (!confirmEstimateLinkedReduction(project, id, true)) {
     return;
   }
   project.items = project.items.filter((selection) => selection.equipId !== id);
@@ -3329,6 +3442,11 @@ function deleteEquipment(equipId, options = {}) {
 }
 
 function openPackModal(packId = null) {
+  state.packFilterKeyword = "";
+  state.packFilterManufacturer = "";
+  state.packFilterGenre = "";
+  state.packFilterType = "";
+  state.packFilterOwnership = "";
   if (!packId) {
     state.editingPackId = null;
     state.packForm = createPackForm();
@@ -3381,7 +3499,7 @@ function syncPackFormFromDOM() {
     items: Array.from(root.querySelectorAll("[data-pack-item-row]"))
       .map((row) => createPackItemRow({
         id: row.dataset.rowId,
-        equipId: toPositiveInt(row.querySelector("[data-pack-item-equip]")?.value, 0),
+        equipId: toPositiveInt(row.dataset.equipId || row.querySelector("[data-pack-item-equip]")?.value, 0),
         qty: Math.max(1, toPositiveInt(row.querySelector("[data-pack-item-qty]")?.value, 1)),
       }))
       .filter((entry) => entry.equipId > 0),
@@ -3405,6 +3523,22 @@ function syncExtraFeeFormFromDOM() {
 function addPackItemRow() {
   syncPackFormFromDOM();
   state.packForm.items.push(createPackItemRow());
+  render();
+}
+
+function addPackEquipment(equipId) {
+  syncPackFormFromDOM();
+  const id = Number(equipId);
+  if (!getEquipment(id)) {
+    return;
+  }
+  const existing = state.packForm.items.find((entry) => entry.equipId === id);
+  if (existing) {
+    existing.qty += 1;
+  } else {
+    state.packForm.items.push(createPackItemRow({ equipId: id, qty: 1 }));
+  }
+  state.packForm.items = state.packForm.items.filter((entry) => entry.equipId > 0);
   render();
 }
 
@@ -4160,9 +4294,16 @@ function renderList() {
   const genreOptions = getLinkedFilterOptions("genre");
   const typeOptions = getLinkedFilterOptions("type");
   const stats = getStats();
+  const activeStockIssues = getSelectionStockIssues(getActiveSelectionProject());
 
   return `
-    <section class="panel">
+    <section class="panel inventory-page">
+      <div class="section-head page-section-head">
+        <div>
+          <h2>機材一覧</h2>
+        </div>
+        <button class="primary-button" data-action="open-add-modal">機材を追加</button>
+      </div>
       <div class="stats-grid">
         <article class="stat-card">
           <p class="stat-label">登録機材</p>
@@ -4183,7 +4324,6 @@ function renderList() {
           <label class="sr-only" for="search-text">検索</label>
           <input id="search-text" class="text-input" type="text" value="${escapeHTML(state.searchText)}" placeholder="メーカー・機材名・メモ・所有で検索" />
         </div>
-        <button class="primary-button" data-action="open-add-modal">機材を追加</button>
       </div>
 
       <input id="import-data-file" type="file" accept="application/json,.json" hidden />
@@ -4196,15 +4336,23 @@ function renderList() {
 
       ${filtered.length > 0 ? `
         <div class="inventory-grid">
+          <div class="inventory-list-head" aria-hidden="true">
+            <span>機材</span>
+            <span>分類</span>
+            <span>所有</span>
+            <span>在庫</span>
+            <span>価格</span>
+            <span>メモ</span>
+            <span>選定・操作</span>
+          </div>
           ${filtered.map((item) => {
             const available = getAvailable(item.id);
             const selectedQty = getSelectedQty(item.id);
+            const hasStockIssue = activeStockIssues.some((issue) => issue.item.id === item.id);
             const stockClass = available <= 0 ? "stock-empty" : available <= 2 ? "stock-low" : "stock-ok";
             return `
-              <article class="inventory-card">
-                <div class="inventory-card-top">
-                  <div class="inventory-card-main">
-                    <div class="equipment-cell">
+              <article class="inventory-card inventory-list-row">
+                <div class="equipment-cell inventory-col-equipment">
                       <button
                         class="asset-icon-button ${hasImageAsset(item) ? "active" : "disabled"}"
                         data-action="open-image-viewer"
@@ -4215,8 +4363,8 @@ function renderList() {
                         ${imageIconSVG()}
                       </button>
                       ${equipmentHeading(item)}
-                    </div>
-                    <div class="inventory-inline-groups">
+                </div>
+                <div class="inventory-inline-groups inventory-col-category">
                       <div class="inline-info">
                         <span class="info-label">ジャンル</span>
                         <div class="type-badge-list">${(item.genres || []).length > 0 ? item.genres.map((entry) => badge(entry, "badge-blue")).join("") : badge("未設定", "badge-blue")}</div>
@@ -4225,36 +4373,27 @@ function renderList() {
                         <span class="info-label">種類</span>
                         <div class="type-badge-list">${typeBadges(item.types)}</div>
                       </div>
-                    </div>
-                  </div>
-                  <div class="inventory-stock">
+                </div>
+                <div class="info-group inventory-ownership inventory-col-owner">
+                  <div class="ownership-list">${ownershipBadges(item.ownerships)}</div>
+                </div>
+                <div class="inventory-stock inventory-col-stock">
                     <span class="stock ${stockClass}">${available}</span>
                     <span class="inventory-stock-total">/ ${item.stock}</span>
-                  </div>
                 </div>
-
-                <div class="inventory-card-bottom">
-                  <div class="info-group inventory-ownership">
-                    <span class="info-label">所有</span>
-                    <div class="ownership-list">${ownershipBadges(item.ownerships)}</div>
-                  </div>
+                <div class="info-group inventory-price inventory-col-price">
                   ${(item.price > 0 || (item.isNetPrice && item.priceLower > 0)) ? `
-                  <div class="info-group inventory-price">
-                    <span class="info-label">${item.isNetPrice ? "上代 / 下代" : "価格"}</span>
                     <p class="note-text">${escapeHTML(formatPrice(item.price))}${item.isNetPrice ? ` / ${escapeHTML(formatPrice(item.priceLower))}` : ""}</p>
-                  </div>
-                  ` : ""}
-                  <div class="info-group inventory-note">
-                    <span class="info-label">メモ</span>
-                    <p class="note-text line-clamp-2">${escapeHTML(item.notes || "-")}</p>
-                  </div>
+                  ` : `<p class="note-text">-</p>`}
                 </div>
-
-                <div class="card-actions">
+                <div class="info-group inventory-note inventory-col-note">
+                    <p class="note-text line-clamp-2">${escapeHTML(item.notes || "-")}</p>
+                </div>
+                <div class="card-actions inventory-col-actions">
                   <div class="action-cluster action-cluster-main">
                     <button class="pill-action" data-action="remove-selection-unit" data-equip-id="${item.id}" ${selectedQty <= 0 ? "disabled" : ""}>-</button>
-                    <span class="selected-qty ${selectedQty <= 0 ? "is-zero" : ""}">${selectedQty}</span>
-                    <button class="pill-action" data-action="add-selection" data-equip-id="${item.id}" ${available <= 0 ? "disabled" : ""}>+</button>
+                    <span class="selected-qty ${selectedQty <= 0 ? "is-zero" : ""} ${hasStockIssue ? "stock-shortage-count" : ""}">${selectedQty}</span>
+                    <button class="pill-action" data-action="add-selection" data-equip-id="${item.id}" ${selectedQty >= item.stock ? "disabled" : ""}>+</button>
                   </div>
                   <div class="action-cluster">
                     <button class="pill-action pill-action-edit" data-action="open-edit-modal" data-equip-id="${item.id}">編集</button>
@@ -4292,9 +4431,10 @@ function renderSelected() {
   const genreOptions = getLinkedFilterOptions("genre");
   const typeOptions = getLinkedFilterOptions("type");
   const projectTotals = getSelectionProjectTotals(project);
+  const stockIssues = getSelectionStockIssues(project);
 
   return `
-      <section class="panel">
+      <section class="panel selection-projects-panel">
         <div class="section-head">
           <div>
             <h2>選定</h2>
@@ -4309,11 +4449,12 @@ function renderSelected() {
         <div class="project-grid">
           ${state.selectionProjects.map((entry) => {
             const totals = getSelectionProjectTotals(entry);
+            const entryStockIssues = getSelectionStockIssues(entry);
             return `
-              <article class="project-card ${state.activeSelectionProjectId === entry.id ? "active" : ""}">
+              <article class="project-card ${state.activeSelectionProjectId === entry.id ? "active" : ""} ${entry.sourceEstimateId ? "estimate-linked-project" : ""} ${entryStockIssues.length > 0 ? "stock-issue-project" : ""}">
                 <button class="project-card-main" data-action="set-active-selection-project" data-project-id="${escapeHTML(entry.id)}">
                   <strong>${escapeHTML(entry.name)}</strong>
-                  <span>${totals.itemCount} 種類 / ${totals.qty} 点</span>
+                  <span>${totals.itemCount} 種類 / ${totals.qty} 点${entry.sourceEstimateId ? " ・ 見積連携" : ""}${entryStockIssues.length > 0 ? ` ・ 在庫不足 ${entryStockIssues.length}件` : ""}</span>
                 </button>
                 <button class="asset-icon-button inline" data-action="delete-selection-project" data-project-id="${escapeHTML(entry.id)}" aria-label="現場を削除">×</button>
               </article>
@@ -4331,15 +4472,16 @@ function renderSelected() {
     </section>
 
     ${project ? `
-      <section class="panel">
+      <section class="panel selection-picker-panel">
         <div class="section-head">
           <div>
             <h2>${escapeHTML(project.name)}</h2>
+            ${project.sourceEstimateId ? `<p class="estimate-linked-label">見積もり「${escapeHTML(project.sourceEstimateName || project.name)}」から作成</p>` : ""}
           </div>
           <div class="selection-workspace-actions">
             <span class="selection-project-summary">${projectTotals.itemCount} 種類 / ${projectTotals.qty} 点</span>
             <button class="ghost-button" data-action="export-selection-pdf" data-project-id="${escapeHTML(project.id)}" ${project.items.length === 0 ? "disabled" : ""}>選定表PDF</button>
-            <button class="secondary-button" data-action="open-checkout-modal" ${project.items.length === 0 ? "disabled" : ""}>持ち出しを確定</button>
+            <button class="secondary-button" data-action="open-checkout-modal" ${(project.items.length === 0 || stockIssues.length > 0) ? "disabled" : ""}>${stockIssues.length > 0 ? "在庫不足のため確定不可" : "持ち出しを確定"}</button>
           </div>
         </div>
 
@@ -4348,21 +4490,29 @@ function renderSelected() {
             <label class="sr-only" for="search-text">検索</label>
             <input id="search-text" class="text-input" type="text" value="${escapeHTML(state.searchText)}" placeholder="メーカー・機材名・メモ・所有で検索" />
           </div>
-          <button class="ghost-button" data-action="create-selection-project">別現場を追加</button>
         </div>
 
         ${renderEquipmentFilterPanel(manufacturerOptions, genreOptions, typeOptions, ownershipNames)}
 
         <div class="muted-row">
-          <span>${filtered.length} 件から追加できます</span>
+          <span>${filtered.length} 件を空き在庫に関わらず、登録総数まで追加できます</span>
           <span>現在の現場: ${escapeHTML(project.name)}</span>
         </div>
+
+        ${stockIssues.length > 0 ? `
+          <div class="stock-issue-banner" role="alert">
+            <strong>在庫不足の機材があるため、持ち出しを確定できません。</strong>
+            <span>${stockIssues.map((issue) => `${escapeHTML(issue.item.name)}：必要 ${issue.requestedQty} / 利用可能 ${issue.availableQty}`).join(" ・ ")}</span>
+            <small>すでに持ち出し確定された機材を差し引いて判定しています。</small>
+          </div>
+        ` : ""}
 
         ${filtered.length > 0 ? `
           <div class="selection-picker-grid">
             ${filtered.map((item) => {
               const available = getAvailable(item.id);
               const selectedQty = getSelectedQty(item.id);
+              const hasStockIssue = stockIssues.some((issue) => issue.item.id === item.id);
               const stockClass = available <= 0 ? "stock-empty" : available <= 2 ? "stock-low" : "stock-ok";
               return `
                 <article class="inventory-card selection-picker-card">
@@ -4390,8 +4540,8 @@ function renderSelected() {
                   <div class="card-actions">
                     <div class="action-cluster action-cluster-main">
                       <button class="pill-action" data-action="remove-selection-unit" data-equip-id="${item.id}" ${selectedQty <= 0 ? "disabled" : ""}>-</button>
-                      <span class="selected-qty ${selectedQty <= 0 ? "is-zero" : ""}">${selectedQty}</span>
-                      <button class="pill-action" data-action="add-selection" data-equip-id="${item.id}" ${available <= 0 ? "disabled" : ""}>+</button>
+                      <span class="selected-qty ${selectedQty <= 0 ? "is-zero" : ""} ${hasStockIssue ? "stock-shortage-count" : ""}">${selectedQty}</span>
+                      <button class="pill-action" data-action="add-selection" data-equip-id="${item.id}" ${selectedQty >= item.stock ? "disabled" : ""}>+</button>
                     </div>
                   </div>
                 </article>
@@ -4407,11 +4557,11 @@ function renderSelected() {
         `}
       </section>
 
-      <section class="panel">
+      <section class="panel selection-result-panel">
         <div class="section-head">
           <div>
             <h2>選定済み機材</h2>
-            <p>${escapeHTML(project.name)} に入っている機材です。</p>
+            <p class="${project.sourceEstimateId ? "estimate-linked-copy" : ""}">${escapeHTML(project.name)} に入っている機材です。${project.sourceEstimateId ? " 見積もり由来の内容は青字で表示しています。" : ""}</p>
           </div>
         </div>
 
@@ -4440,29 +4590,21 @@ function renderSelected() {
             ${project.items.map((selection) => {
               const item = getEquipment(selection.equipId);
               const ownershipAvailability = getOwnershipAvailability(selection.equipId);
+              const hasStockIssue = stockIssues.some((issue) => issue.item.id === selection.equipId);
               return `
-                <article class="selection-card">
-                  <div class="selection-card-top">
-                    <div class="selection-heading">
-                      ${equipmentHeading(item)}
-                      ${(item?.genres || []).length > 0 ? item.genres.map((entry) => badge(entry, "badge-blue")).join("") : badge("未設定", "badge-blue")}
-                    </div>
-                    <div class="selection-qty-badge">×${selection.qty}</div>
+                <article class="selection-card selection-summary-row ${project.sourceEstimateId ? "estimate-linked-selection" : ""} ${hasStockIssue ? "stock-issue-selection" : ""}">
+                  <div class="selection-summary-main">
+                    ${project.sourceEstimateId ? `<span class="estimate-summary-type">見積連携</span>` : ""}
+                    ${equipmentHeading(item)}
+                    <div class="ownership-list">${ownershipAvailability.map((entry) => `<span class="ownership-pill">${escapeHTML(entry.ownerName)} <strong>${entry.available}</strong></span>`).join("")}</div>
+                    ${hasStockIssue ? `<span class="stock-issue-text">在庫不足</span>` : ""}
                   </div>
-
-                  <div class="info-group info-group-wide">
-                    <span class="info-label">所有の残数</span>
-                    <div class="ownership-list">
-                      ${ownershipAvailability.map((entry) => `<span class="ownership-pill">${escapeHTML(entry.ownerName)} <strong>${entry.available}</strong></span>`).join("")}
-                    </div>
-                    <div class="sub-note">持ち出し確定時に所有ごとの数を振り分けます</div>
-                  </div>
-
-                  <div class="card-actions">
+                  <div class="selection-summary-actions">
+                    <strong class="${hasStockIssue ? "stock-shortage-count" : ""}">×${selection.qty}</strong>
                     <div class="action-cluster action-cluster-main">
                       <button class="pill-action" data-action="remove-selection-unit" data-equip-id="${selection.equipId}">-</button>
-                      <span class="selected-qty">${selection.qty}</span>
-                      <button class="pill-action" data-action="add-selection" data-equip-id="${selection.equipId}" ${getAvailable(selection.equipId) <= 0 ? "disabled" : ""}>+</button>
+                      <span class="selected-qty ${hasStockIssue ? "stock-shortage-count" : ""}">${selection.qty}</span>
+                      <button class="pill-action" data-action="add-selection" data-equip-id="${selection.equipId}" ${selection.qty >= item.stock ? "disabled" : ""}>+</button>
                     </div>
                     <div class="action-cluster action-cluster-danger">
                       <button class="pill-action pill-action-danger" data-action="remove-selection-all" data-equip-id="${selection.equipId}">外す</button>
@@ -5017,6 +5159,111 @@ function renderReturnModal() {
   `;
 }
 
+function renderEstimateCurrentSummary(project) {
+  const calculation = calcProjectPrice(project.id, []);
+  const canConvert = (project.items || []).length > 0 || (project.packItems || []).length > 0;
+  const stockIssues = getEstimateStockIssues(project);
+
+  return `
+    <aside class="estimate-current-summary" aria-label="見積もりに選んだ内容">
+      <div class="estimate-summary-head">
+        <div>
+          <h3>見積もり内容</h3>
+          <p>選んだ内容はここにすぐ反映されます。</p>
+        </div>
+        <strong>${calculation.items.length} 項目</strong>
+      </div>
+
+      ${calculation.items.length > 0 ? `
+        <div class="estimate-summary-list">
+          ${(project.items || []).map((selection) => {
+            const item = getEquipment(selection.equipId);
+            const unitPrice = item?.price || 0;
+            return `
+              <article class="estimate-summary-row">
+                <div class="estimate-summary-item-main">
+                  <span class="estimate-summary-type">機材</span>
+                  <strong>${escapeHTML(item ? `${item.manufacturer} ${item.name}` : "(不明)")}</strong>
+                  <span>${escapeHTML(formatPrice(unitPrice))} × ${selection.qty}</span>
+                </div>
+                <div class="estimate-summary-row-actions">
+                  <strong>${escapeHTML(formatPrice(unitPrice * selection.qty))}</strong>
+                  <div class="action-cluster">
+                    <button class="pill-action" data-action="remove-estimate-selection-unit" data-equip-id="${selection.equipId}">-</button>
+                    <span class="selected-qty">${selection.qty}</span>
+                    <button class="pill-action" data-action="add-estimate-selection" data-equip-id="${selection.equipId}">+</button>
+                    <button class="pill-action pill-action-danger" data-action="remove-estimate-selection-all" data-equip-id="${selection.equipId}">外す</button>
+                  </div>
+                </div>
+              </article>
+            `;
+          }).join("")}
+          ${(project.packItems || []).map((selection) => {
+            const pack = getPack(selection.packId);
+            const unitPrice = pack?.price || 0;
+            return `
+              <article class="estimate-summary-row">
+                <div class="estimate-summary-item-main">
+                  <span class="estimate-summary-type">セット</span>
+                  <strong>${escapeHTML(pack?.name || "(不明)")}</strong>
+                  <span>${escapeHTML(formatPrice(unitPrice))} × ${selection.qty}</span>
+                </div>
+                <div class="estimate-summary-row-actions">
+                  <strong>${escapeHTML(formatPrice(unitPrice * selection.qty))}</strong>
+                  <div class="action-cluster">
+                    <button class="pill-action" data-action="remove-estimate-pack-selection-unit" data-pack-id="${escapeHTML(selection.packId)}">-</button>
+                    <span class="selected-qty">${selection.qty}</span>
+                    <button class="pill-action" data-action="add-estimate-pack-selection" data-pack-id="${escapeHTML(selection.packId)}" ${canAddEstimatePackSelection(project.id, selection.packId) ? "" : "disabled"}>+</button>
+                    <button class="pill-action pill-action-danger" data-action="remove-estimate-pack-selection-all" data-pack-id="${escapeHTML(selection.packId)}">外す</button>
+                  </div>
+                </div>
+              </article>
+            `;
+          }).join("")}
+          ${(project.extraItems || []).map((item) => `
+            <article class="estimate-summary-row">
+              <div class="estimate-summary-item-main">
+                <span class="estimate-summary-type">${escapeHTML(item.category || "追加費用")}</span>
+                <strong>${escapeHTML(item.name)}</strong>
+                <span>${escapeHTML(formatPrice(item.unitPrice))} × ${item.qty}</span>
+              </div>
+              <div class="estimate-summary-row-actions">
+                <strong>${escapeHTML(formatPrice(item.unitPrice * item.qty))}</strong>
+                ${item.extraFeeId ? `
+                  <button class="pill-action pill-action-danger" data-action="remove-estimate-extra-selection-all" data-template-id="${escapeHTML(item.extraFeeId)}">外す</button>
+                ` : `
+                  <button class="pill-action pill-action-danger" data-action="delete-estimate-extra-item" data-extra-id="${escapeHTML(item.id)}">削除</button>
+                `}
+              </div>
+            </article>
+          `).join("")}
+        </div>
+      ` : `
+        <div class="estimate-summary-empty">
+          <strong>まだ何も選ばれていません</strong>
+          <span>左の候補から機材やセットを追加してください。</span>
+        </div>
+      `}
+
+      ${stockIssues.length > 0 ? `
+        <div class="estimate-stock-notice">
+          <strong>在庫を超える見積もりです</strong>
+          <span>${stockIssues.map((issue) => `${escapeHTML(issue.item.name)} ${issue.shortfall}点不足`).join(" ・ ")}</span>
+          <small>選定への転用はできますが、在庫を調整するまで持ち出し確定はできません。</small>
+        </div>
+      ` : ""}
+
+      <div class="estimate-summary-total">
+        <span>現在の小計</span>
+        <strong>${escapeHTML(formatPrice(calculation.subtotal))}</strong>
+      </div>
+      <button class="ghost-button estimate-summary-price-button" data-action="open-price-calc-modal" data-project-id="${escapeHTML(project.id)}" ${calculation.items.length > 0 ? "" : "disabled"}>料金の詳細を確認</button>
+      <button class="primary-button estimate-summary-convert-button" data-action="convert-estimate-to-selection" data-project-id="${escapeHTML(project.id)}" ${canConvert ? "" : "disabled"}>この内容で選定へ進む</button>
+      <p class="estimate-summary-footnote">機材と数量を引き継いだ選定案件を作成します。</p>
+    </aside>
+  `;
+}
+
 function renderEstimates() {
   const project = getActiveEstimateProject();
   const filtered = getFilteredEquipment();
@@ -5036,7 +5283,6 @@ function renderEstimates() {
         </div>
         <div class="section-head-actions">
           <button class="primary-button" data-action="create-estimate-project">見積もりを追加</button>
-          <button class="ghost-button" data-action="convert-estimate-to-selection" data-project-id="${escapeHTML(project?.id || "")}" ${project ? "" : "disabled"}>選定に反映</button>
         </div>
       </div>
 
@@ -5065,16 +5311,25 @@ function renderEstimates() {
       `}
 
       ${project ? `
-        <section class="panel section-panel-inner">
+        <section class="panel section-panel-inner estimate-active-project">
           <div class="section-head">
             <div>
               <h2>${escapeHTML(project.name)}</h2>
             </div>
             <div class="selection-workspace-actions">
               <span class="selection-project-summary">機材 ${projectTotals.qty} 点 / セット ${projectTotals.packQty} 件 / 追加費用 ${projectTotals.extraCount} 件</span>
-              <button class="secondary-button price-calc-button" data-action="open-price-calc-modal" data-project-id="${escapeHTML(project.id)}">料金計算</button>
             </div>
           </div>
+
+          <div class="estimate-flow-guide" aria-label="見積もりから選定までの流れ">
+            <div class="estimate-flow-step active"><span>1</span><strong>見積もる機材を選ぶ</strong></div>
+            <div class="estimate-flow-arrow">→</div>
+            <div class="estimate-flow-step"><span>2</span><strong>内容と料金を確認</strong></div>
+            <div class="estimate-flow-arrow">→</div>
+            <div class="estimate-flow-step"><span>3</span><strong>選定へ引き継ぐ</strong></div>
+          </div>
+
+          ${renderEstimateCurrentSummary(project)}
 
           <section class="panel section-panel-inner estimate-subsection estimate-panel-packages">
             <div class="section-head">
@@ -5193,37 +5448,6 @@ function renderEstimates() {
                 </div>
               ` : `<div class="empty-state compact"><p>追加費用テンプレートはまだありません。</p></div>`}
 
-              ${(project.extraItems || []).length > 0 ? `
-                <div class="estimate-selected-list">
-                  <div class="section-head estimate-selected-head">
-                    <div>
-                      <h3>選択中の追加費用</h3>
-                      <p>この見積もりに反映される費用項目です。</p>
-                    </div>
-                  </div>
-                  <div class="history-list">
-                    ${project.extraItems.map((item) => `
-                      <article class="history-card estimate-selected-extra-card">
-                        <header class="history-header">
-                          <div class="history-title">
-                            ${badge(item.category, "badge-gray")}
-                            <strong>${escapeHTML(item.name)}</strong>
-                            <span>${escapeHTML(formatPrice(item.unitPrice))} × ${item.qty}</span>
-                          </div>
-                          <div class="history-header-actions">
-                            <span>${escapeHTML(formatPrice(item.unitPrice * item.qty))}</span>
-                            ${item.extraFeeId ? `
-                              <button class="mini-button mini-button-danger" data-action="remove-estimate-extra-selection-all" data-template-id="${escapeHTML(item.extraFeeId)}">外す</button>
-                            ` : `
-                              <button class="mini-button mini-button-danger" data-action="delete-estimate-extra-item" data-extra-id="${escapeHTML(item.id)}">削除</button>
-                            `}
-                          </div>
-                        </header>
-                      </article>
-                    `).join("")}
-                  </div>
-                </div>
-              ` : ""}
             ` : `
               <div class="estimate-collapsed-note">${projectTotals.extraCount} 件を登録中</div>
             `}
@@ -5259,9 +5483,9 @@ function renderEstimates() {
                       </div>
                       <div class="inventory-inline-groups">
                         <div class="inline-info">
-                          <span class="info-label">在庫残</span>
-                          <span class="stock ${stockClass}">${remainingStock}</span>
-                          <span class="inventory-stock-total">/ ${item.stock}</span>
+                          <span class="info-label">${remainingStock < 0 ? "在庫超過" : "在庫残"}</span>
+                          <span class="stock ${stockClass}">${remainingStock < 0 ? `${Math.abs(remainingStock)} 点` : remainingStock}</span>
+                          ${remainingStock < 0 ? "" : `<span class="inventory-stock-total">/ ${item.stock}</span>`}
                         </div>
                         <div class="inline-info">
                           <span class="info-label">${item.isNetPrice ? "上代" : "価格"}</span>
@@ -5279,7 +5503,7 @@ function renderEstimates() {
                     <div class="action-cluster action-cluster-main">
                       <button class="pill-action" data-action="remove-estimate-selection-unit" data-equip-id="${item.id}" ${selectedQty <= 0 ? "disabled" : ""}>-</button>
                       <span class="selected-qty ${selectedQty <= 0 ? "is-zero" : ""}">${selectedQty}</span>
-                      <button class="pill-action" data-action="add-estimate-selection" data-equip-id="${item.id}" ${remainingStock <= 0 ? "disabled" : ""}>+</button>
+                      <button class="pill-action" data-action="add-estimate-selection" data-equip-id="${item.id}">+</button>
                     </div>
                   </div>
                 </article>
@@ -5299,11 +5523,16 @@ function renderPackModal() {
   }
 
   const isEditing = state.editingPackId !== null;
+  const filteredEquipment = getPackFilteredEquipment();
+  const manufacturerOptions = [...new Set(state.equipment.map((item) => item.manufacturer).filter(Boolean))].sort(compareText);
+  const genreOptions = [...new Set(state.equipment.flatMap((item) => item.genres || []).filter(Boolean))].sort(compareText);
+  const typeOptions = [...new Set(state.equipment.flatMap((item) => item.types || []).filter(Boolean))].sort(compareText);
+  const ownershipOptions = [...new Set(state.equipment.flatMap((item) => item.ownerships.map((entry) => entry.name)).filter(Boolean))].sort(compareText);
 
   return `
     <div class="modal open">
       <div class="modal-backdrop" data-action="close-pack-modal"></div>
-      <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="pack-modal-title">
+      <div class="modal-card modal-card-wide pack-modal-card" role="dialog" aria-modal="true" aria-labelledby="pack-modal-title">
         <div class="modal-head">
           <div>
             <h2 id="pack-modal-title">${isEditing ? "セットを編集" : "セットを追加"}</h2>
@@ -5332,29 +5561,49 @@ function renderPackModal() {
             <div class="ownership-editor-head">
               <div>
                 <h3>セット内容</h3>
-                <p>このセットに含める機材を登録します。</p>
+                <p>検索と絞り込みから、セットに含める機材を追加します。</p>
               </div>
-              <button class="ghost-button" data-action="add-pack-item-row">機材を追加</button>
             </div>
 
-            ${state.packForm.items.map((entry) => `
-              <div class="dependency-rule-row add-form-dependency-row" data-pack-item-row data-row-id="${escapeHTML(entry.id)}">
-                <div class="dep-rule-fields dep-rule-fields-pack-form">
-                  <div class="field">
-                    <label>機材</label>
-                    <select class="select" data-pack-item-equip>
-                      <option value="">選択してください</option>
-                      ${state.equipment.map((item) => `<option value="${item.id}"${entry.equipId === item.id ? " selected" : ""}>${escapeHTML(item.manufacturer)} ${escapeHTML(item.name)}</option>`).join("")}
-                    </select>
-                  </div>
-                  <div class="field">
-                    <label>数量</label>
-                    <input class="number-input" data-pack-item-qty type="number" min="1" value="${Math.max(1, toPositiveInt(entry.qty, 1))}" />
-                  </div>
-                </div>
-                <button class="pill-action pill-action-danger" data-action="remove-pack-item-row" data-row-id="${escapeHTML(entry.id)}">削除</button>
+            <div class="pack-filter-toolbar">
+              <div class="search-wrap">
+                <label class="sr-only" for="pack-filter-keyword">機材を検索</label>
+                <input id="pack-filter-keyword" class="text-input" type="text" value="${escapeHTML(state.packFilterKeyword)}" placeholder="メーカー・機材名・メモ・所有で検索" />
               </div>
-            `).join("")}
+              <div class="pack-filter-grid">
+                <select id="pack-filter-manufacturer" class="select"><option value="">全メーカー</option>${manufacturerOptions.map((entry) => `<option value="${escapeHTML(entry)}"${state.packFilterManufacturer === entry ? " selected" : ""}>${escapeHTML(entry)}</option>`).join("")}</select>
+                <select id="pack-filter-genre" class="select"><option value="">全ジャンル</option>${genreOptions.map((entry) => `<option value="${escapeHTML(entry)}"${state.packFilterGenre === entry ? " selected" : ""}>${escapeHTML(entry)}</option>`).join("")}</select>
+                <select id="pack-filter-type" class="select"><option value="">全種類</option>${typeOptions.map((entry) => `<option value="${escapeHTML(entry)}"${state.packFilterType === entry ? " selected" : ""}>${escapeHTML(entry)}</option>`).join("")}</select>
+                <select id="pack-filter-ownership" class="select"><option value="">全所有</option>${ownershipOptions.map((entry) => `<option value="${escapeHTML(entry)}"${state.packFilterOwnership === entry ? " selected" : ""}>${escapeHTML(entry)}</option>`).join("")}</select>
+                <button class="danger-button" data-action="clear-pack-filters">条件をクリア</button>
+              </div>
+            </div>
+
+            <div class="pack-equipment-picker">
+              ${filteredEquipment.length > 0 ? filteredEquipment.map((item) => {
+                const selected = state.packForm.items.find((entry) => entry.equipId === item.id);
+                return `
+                  <article class="pack-equipment-option ${selected ? "selected" : ""}">
+                    <div>${equipmentHeading(item)}<span>${escapeHTML((item.types || []).join(" / ") || "未設定")}</span></div>
+                    <button class="${selected ? "ghost-button" : "primary-button"}" data-action="add-pack-equipment" data-equip-id="${item.id}">${selected ? `追加済み ×${selected.qty}` : "追加"}</button>
+                  </article>
+                `;
+              }).join("") : `<p class="sub-note">条件に一致する機材がありません。</p>`}
+            </div>
+
+            <div class="pack-selected-items">
+              <h4>選択中の機材</h4>
+              ${state.packForm.items.filter((entry) => entry.equipId > 0).map((entry) => {
+                const item = getEquipment(entry.equipId);
+                return `
+                  <div class="pack-selected-row" data-pack-item-row data-row-id="${escapeHTML(entry.id)}" data-equip-id="${entry.equipId}">
+                    <strong>${escapeHTML(item ? `${item.manufacturer} ${item.name}` : "(不明)")}</strong>
+                    <label>数量 <input class="number-input" data-pack-item-qty type="number" min="1" value="${Math.max(1, toPositiveInt(entry.qty, 1))}" /></label>
+                    <button class="pill-action pill-action-danger" data-action="remove-pack-item-row" data-row-id="${escapeHTML(entry.id)}">外す</button>
+                  </div>
+                `;
+              }).join("") || `<p class="sub-note">機材はまだ選ばれていません。</p>`}
+            </div>
           </div>
         </div>
 
@@ -5582,53 +5831,54 @@ function render() {
   const selectedCount = getTotalSelectionQty();
 
   app.innerHTML = `
-    <header class="hero">
-      <div class="hero-title-wrap">
-        <div>
-          <h1>${escapeHTML(state.appSettings.pageTitle)}</h1>
-          <p class="sync-status ${getSyncStatusClass()}">${escapeHTML(getSyncStatusLabel())}</p>
-        </div>
+    <aside class="app-sidebar">
+      <div class="sidebar-brand">
+        <span class="sidebar-brand-mark">機</span>
+        <strong>${escapeHTML(state.appSettings.pageTitle)}</strong>
       </div>
-      <div class="hero-actions">
-        <div class="hero-corner-actions">
-          <button class="mini-button" data-action="edit-page-title">タイトル設定</button>
-          <button class="mini-button" data-action="export-data">書き出し</button>
-          <button class="mini-button" data-action="import-data">読み込み</button>
-        </div>
-        ${selectedCount > 0 ? `
-          <button class="floating-button" data-action="set-tab" data-tab="selected">
-            選定中
-            <span class="button-badge">${selectedCount}</span>
-          </button>
-        ` : ""}
-      </div>
-    </header>
-
-    <nav class="tabs">
+      <nav class="tabs" aria-label="メインナビゲーション">
       <button class="tab-button ${state.tab === "list" ? "active" : ""}" data-action="set-tab" data-tab="list">
-        <span class="tab-title">一覧</span>
-        <span class="tab-caption">機材の確認と検索</span>
+        <span class="tab-icon">▤</span><span class="tab-title">機材一覧</span>
       </button>
       <button class="tab-button ${state.tab === "estimate" ? "active" : ""}" data-action="set-tab" data-tab="estimate">
-        <span class="tab-title">見積もり</span>
-        <span class="tab-caption">金額算出用のリスト</span>
+        <span class="tab-icon">□</span><span class="tab-title">見積もり</span>
       </button>
       <button class="tab-button ${state.tab === "selected" ? "active" : ""}" data-action="set-tab" data-tab="selected">
-        <span class="tab-title">選定</span>
-        <span class="tab-caption">持ち出し候補を整理</span>
+        <span class="tab-icon">✓</span><span class="tab-title">選定</span>
         ${selectedCount > 0 ? `<span class="badge-counter">${selectedCount}</span>` : ""}
       </button>
       <button class="tab-button ${state.tab === "history" ? "active" : ""}" data-action="set-tab" data-tab="history">
-        <span class="tab-title">履歴</span>
-        <span class="tab-caption">返却状況まで確認</span>
+        <span class="tab-icon">↔</span><span class="tab-title">持出・返却</span>
         ${activeCheckoutCount > 0 ? `<span class="badge-counter">${activeCheckoutCount}</span>` : ""}
       </button>
-    </nav>
-
-    ${state.tab === "list" ? renderList() : ""}
-  ${state.tab === "estimate" ? renderEstimates() : ""}
-    ${state.tab === "selected" ? renderSelected() : ""}
-    ${state.tab === "history" ? renderHistory() : ""}
+      </nav>
+      <div class="sidebar-selection-summary">
+        <span>現在の選定</span>
+        <strong>${selectedCount} 点</strong>
+        <button class="ghost-button" data-action="set-tab" data-tab="selected" ${selectedCount > 0 ? "" : "disabled"}>選定を確認</button>
+      </div>
+    </aside>
+    <div class="app-workspace">
+      <header class="hero">
+        <div class="hero-title-wrap">
+          <h1>${escapeHTML(state.appSettings.pageTitle)}</h1>
+        </div>
+        <div class="hero-actions">
+          <p class="sync-status ${getSyncStatusClass()}"><span class="sync-dot"></span>${escapeHTML(getSyncStatusLabel())}</p>
+          <div class="hero-corner-actions">
+            <button class="mini-button" data-action="export-data">書き出し</button>
+            <button class="mini-button" data-action="import-data">読み込み</button>
+            <button class="mini-button" data-action="edit-page-title" aria-label="タイトル設定">設定</button>
+          </div>
+        </div>
+      </header>
+      <main class="workspace-content">
+        ${state.tab === "list" ? renderList() : ""}
+        ${state.tab === "estimate" ? renderEstimates() : ""}
+        ${state.tab === "selected" ? renderSelected() : ""}
+        ${state.tab === "history" ? renderHistory() : ""}
+      </main>
+    </div>
     ${renderAddModal()}
     ${renderPackModal()}
     ${renderExtraFeeModal()}
@@ -5694,6 +5944,12 @@ app.addEventListener("click", (event) => {
       return;
     case "open-pack-modal":
       openPackModal();
+      return;
+    case "add-pack-equipment":
+      addPackEquipment(target.dataset.equipId);
+      return;
+    case "clear-pack-filters":
+      clearPackFilters();
       return;
     case "delete-pack-in-modal":
       if (state.editingPackId) {
@@ -5856,6 +6112,10 @@ app.addEventListener("click", (event) => {
         window.alert("この現場にはまだ機材がありません。");
         return;
       }
+      if (getSelectionStockIssues(getActiveSelectionProject()).length > 0) {
+        window.alert("在庫不足の機材があるため、持ち出しを確定できません。数量または在庫状況を調整してください。");
+        return;
+      }
       state.checkoutProjectId = state.activeSelectionProjectId;
       state.checkoutForm = buildDefaultCheckoutForm(getActiveSelectionProject());
       state.showCheckoutModal = true;
@@ -5954,6 +6214,11 @@ app.addEventListener("click", (event) => {
 });
 
 app.addEventListener("input", (event) => {
+  if (event.target.id === "pack-filter-keyword") {
+    state.packFilterKeyword = event.target.value;
+    return;
+  }
+
   if (event.target.id === "search-text") {
     state.searchText = event.target.value;
     render();
@@ -5981,15 +6246,20 @@ app.addEventListener("input", (event) => {
     clampCheckoutAllocationInputs(row?.dataset.equipId, row?.dataset.ownerName);
   }
 
-  if (event.target.matches("[data-adj-type]") || event.target.matches("[data-adj-value]") || event.target.matches("[data-adj-label]")) {
+  if (event.target.matches("[data-adj-value]") || event.target.matches("[data-adj-label]")) {
     syncPriceAdjustmentsFromDOM();
-    render();
     return;
   }
 
 });
 
 app.addEventListener("keydown", (event) => {
+  if (event.target.id === "pack-filter-keyword" && event.key === "Enter") {
+    event.preventDefault();
+    state.packFilterKeyword = event.target.value;
+    render();
+  }
+
   if (event.target.id === "add-genre" && event.key === "Enter") {
     event.preventDefault();
     addGenreChip();
@@ -6053,6 +6323,26 @@ app.addEventListener("change", (event) => {
   }
 
   switch (event.target.id) {
+    case "pack-filter-keyword":
+      state.packFilterKeyword = event.target.value;
+      render();
+      return;
+    case "pack-filter-manufacturer":
+      state.packFilterManufacturer = event.target.value;
+      render();
+      return;
+    case "pack-filter-genre":
+      state.packFilterGenre = event.target.value;
+      render();
+      return;
+    case "pack-filter-type":
+      state.packFilterType = event.target.value;
+      render();
+      return;
+    case "pack-filter-ownership":
+      state.packFilterOwnership = event.target.value;
+      render();
+      return;
     case "filter-manufacturer":
       state.filterManufacturer = event.target.value;
       render();
@@ -6073,7 +6363,7 @@ app.addEventListener("change", (event) => {
       break;
   }
 
-  if (event.target.matches("[data-adj-type]") || event.target.matches("[data-adj-scope]")) {
+  if (event.target.matches("[data-adj-type]") || event.target.matches("[data-adj-scope]") || event.target.matches("[data-adj-value]") || event.target.matches("[data-adj-label]")) {
     syncPriceAdjustmentsFromDOM();
     render();
   }
