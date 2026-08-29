@@ -543,6 +543,18 @@ function createEstimateExtraItem(seed = {}) {
   };
 }
 
+function createExternalEquipmentItem(seed = {}) {
+  return {
+    id: String(seed.id ?? `external-${Date.now()}-${Math.random().toString(16).slice(2)}`),
+    name: String(seed.name ?? "").trim(),
+    supplier: String(seed.supplier ?? "").trim(),
+    qty: Math.max(1, toPositiveInt(seed.qty, 1)),
+    unitPrice: toPositiveInt(seed.unitPrice, 0),
+    notes: String(seed.notes ?? "").trim(),
+    sourceEstimateQty: toPositiveInt(seed.sourceEstimateQty, 0),
+  };
+}
+
 function createExtraFeeTemplate(seed = {}) {
   return {
     id: String(seed.id ?? `extra-fee-${Date.now()}-${Math.random().toString(16).slice(2)}`),
@@ -605,6 +617,7 @@ function normalizeEstimateProjects(rawProjects, equipment, packs = [], extraFeeT
         id: String(item?.id ?? `estimate-pack-${Date.now()}-${index}-${itemIndex}`),
         packId: String(item?.packId ?? "").trim(),
         qty: Math.max(1, toPositiveInt(item?.qty, 1)),
+        unitPrice: toPositiveInt(item?.unitPrice, getPackPriceById(packs, item?.packId)),
       }))
       .filter((item) => item.packId && (validPackIds.size === 0 || validPackIds.has(item.packId))),
     extraItems: (Array.isArray(project?.extraItems) ? project.extraItems : []).map((item) => {
@@ -618,7 +631,14 @@ function normalizeEstimateProjects(rawProjects, equipment, packs = [], extraFeeT
         notes: String(item?.notes ?? template?.notes ?? "").trim(),
       });
     }).filter((item) => Boolean(item.name)),
+    externalItems: (Array.isArray(project?.externalItems) ? project.externalItems : [])
+      .map((item) => createExternalEquipmentItem(item))
+      .filter((item) => Boolean(item.name)),
   }));
+}
+
+function getPackPriceById(packs, packId) {
+  return (packs || []).find((pack) => pack.id === String(packId))?.price ?? 0;
 }
 
 function getEquipmentDependencyRules(sourceEquipId) {
@@ -684,6 +704,10 @@ function normalizeSelectionProjects(rawProjects, equipment, packs = []) {
       }))
       .filter((item) => item.packId && (validPackIds.size === 0 || validPackIds.has(item.packId)));
 
+    const externalItems = (Array.isArray(project?.externalItems) ? project.externalItems : [])
+      .map((item) => createExternalEquipmentItem(item))
+      .filter((item) => Boolean(item.name));
+
     const sourceEstimateId = String(project?.sourceEstimateId ?? "").trim();
     const storedSourceQuantities = project?.sourceEstimateQuantities && typeof project.sourceEstimateQuantities === "object"
       ? Object.entries(project.sourceEstimateQuantities).reduce((result, [equipId, qty]) => {
@@ -706,6 +730,7 @@ function normalizeSelectionProjects(rawProjects, equipment, packs = []) {
       sourceEstimateQuantities,
       items,
       packItems,
+      externalItems,
     };
   });
 }
@@ -780,7 +805,9 @@ const state = {
   estimateSectionOpen: {
     packages: false,
     extras: false,
+    external: false,
   },
+  selectionExternalOpen: false,
   showCheckoutModal: false,
   showPriceCalcModal: false,
   estimateExportModal: null,
@@ -1757,6 +1784,7 @@ function exportEstimatePdf(projectId = state.activeEstimateProjectId) {
       "見積サマリー",
       renderPrintSummary([
         { label: "機材明細", value: `${project.items.length} 件` },
+        { label: "外部調達", value: `${(project.externalItems || []).length} 件` },
         { label: "セット", value: `${(project.packItems || []).length} 件` },
         { label: "追加費用", value: `${(project.extraItems || []).length} 件` },
         { label: "小計", value: formatPrice(calc.subtotal) },
@@ -1769,7 +1797,7 @@ function exportEstimatePdf(projectId = state.activeEstimateProjectId) {
       renderPrintTable(
         ["区分", "品目", "単価", "数量", "小計"],
         calc.items.map((entry) => [
-          escapeHTML(entry.scopeKey.startsWith("equipment:") ? "機材" : entry.scopeKey.startsWith("pack:") ? "セット" : "追加費用"),
+          escapeHTML(entry.scopeKey.startsWith("equipment:") ? "機材" : entry.scopeKey.startsWith("pack:") ? "セット" : entry.scopeKey.startsWith("external:") ? "外部調達" : "追加費用"),
           escapeHTML(entry.name),
           escapeHTML(formatPrice(entry.unitPrice)),
           escapeHTML(String(entry.qty)),
@@ -1791,7 +1819,7 @@ function exportEstimatePdf(projectId = state.activeEstimateProjectId) {
             return [
               escapeHTML(pack?.name || "(不明)"),
               escapeHTML(String(entry.qty)),
-              escapeHTML(formatPrice(pack?.price || 0)),
+              escapeHTML(formatPrice(toPositiveInt(entry.unitPrice, pack?.price || 0))),
               escapeHTML(getPackItemSummary(pack) || "-"),
             ];
           })
@@ -1856,6 +1884,25 @@ function exportSelectionPdf(projectId = state.activeSelectionProjectId) {
       project.name
     ),
   ];
+
+  if ((project.externalItems || []).length > 0) {
+    sections.push(
+      renderPrintSection(
+        "在庫外・レンタル機材",
+        renderPrintTable(
+          ["機材名", "調達先", "数量", "参考単価", "メモ"],
+          project.externalItems.map((item) => [
+            escapeHTML(item.name),
+            escapeHTML(item.supplier || "未定"),
+            escapeHTML(String(item.qty)),
+            escapeHTML(formatPrice(item.unitPrice)),
+            escapeHTML(item.notes || "-"),
+          ])
+        ),
+        "自社在庫の集計・持ち出し確定には含まれません。"
+      )
+    );
+  }
 
   if (warnings.length > 0) {
     sections.push(
@@ -1998,6 +2045,9 @@ function exportHistoryGroupPdf(historyIdsRaw) {
 
 function exportOverallResultPdf() {
   const aggregate = new Map();
+  const externalRows = state.selectionProjects.flatMap((project) =>
+    (project.externalItems || []).map((item) => ({ projectName: project.name, ...item }))
+  );
 
   state.selectionProjects.forEach((project) => {
     getSelectionProjectRequirementMap(project).forEach((qty, equipId) => {
@@ -2008,7 +2058,7 @@ function exportOverallResultPdf() {
     });
   });
 
-  if (aggregate.size === 0 && state.history.length === 0) {
+  if (aggregate.size === 0 && externalRows.length === 0 && state.history.length === 0) {
     window.alert("全体リザルトに出力できるデータがありません。");
     return;
   }
@@ -2039,6 +2089,7 @@ function exportOverallResultPdf() {
         { label: "選定合計", value: `${aggregateRows.reduce((sum, entry) => sum + Number(entry.cells[3]), 0)} 点` },
         { label: "持ち出し中", value: `${state.history.filter((entry) => !entry.returned).reduce((sum, entry) => sum + entry.qty, 0)} 点` },
         { label: "機材種類", value: `${aggregateRows.length} 種類` },
+        { label: "外部調達", value: `${externalRows.reduce((sum, item) => sum + item.qty, 0)} 点` },
       ])
     ),
     renderPrintSection(
@@ -2051,6 +2102,26 @@ function exportOverallResultPdf() {
       "全現場の選定状況を合算した一覧です。"
     ),
   ];
+
+  if (externalRows.length > 0) {
+    sections.push(
+      renderPrintSection(
+        "在庫外・レンタル機材",
+        renderPrintTable(
+          ["現場", "機材名", "調達先", "数量", "参考単価", "メモ"],
+          externalRows.map((item) => [
+            escapeHTML(item.projectName),
+            escapeHTML(item.name),
+            escapeHTML(item.supplier || "未定"),
+            escapeHTML(String(item.qty)),
+            escapeHTML(formatPrice(item.unitPrice)),
+            escapeHTML(item.notes || "-"),
+          ])
+        ),
+        "自社在庫とは分けて表示しています。"
+      )
+    );
+  }
 
   state.selectionProjects.forEach((project) => {
     const projectRows = Array.from(getSelectionProjectRequirementMap(project).entries())
@@ -2378,6 +2449,10 @@ function getEstimateExtraItems(projectId = state.activeEstimateProjectId) {
   return getEstimateProject(projectId)?.extraItems ?? [];
 }
 
+function getProjectExternalItems(project) {
+  return project?.externalItems ?? [];
+}
+
 function getEstimateSelectedExtraQty(projectId, templateId) {
   return getEstimateExtraItems(projectId)
     .filter((item) => item.extraFeeId === String(templateId))
@@ -2528,11 +2603,14 @@ function confirmEstimateLinkedReduction(project, equipId, removingAll = false) {
 function getSelectionProjectTotals(project) {
   const items = project?.items ?? [];
   const packItems = project?.packItems ?? [];
+  const externalItems = project?.externalItems ?? [];
   return {
     itemCount: items.length,
     qty: items.reduce((sum, item) => sum + item.qty, 0),
     packCount: packItems.length,
     packQty: packItems.reduce((sum, item) => sum + item.qty, 0),
+    externalCount: externalItems.length,
+    externalQty: externalItems.reduce((sum, item) => sum + item.qty, 0),
   };
 }
 
@@ -2540,12 +2618,15 @@ function getEstimateProjectTotals(project) {
   const items = project?.items ?? [];
   const packItems = project?.packItems ?? [];
   const extraItems = project?.extraItems ?? [];
+  const externalItems = project?.externalItems ?? [];
   return {
     itemCount: items.length,
     qty: items.reduce((sum, item) => sum + item.qty, 0),
     packCount: packItems.length,
     packQty: packItems.reduce((sum, item) => sum + item.qty, 0),
     extraCount: extraItems.length,
+    externalCount: externalItems.length,
+    externalQty: externalItems.reduce((sum, item) => sum + item.qty, 0),
   };
 }
 
@@ -2590,6 +2671,7 @@ function createSelectionProject(name = "") {
     sourceEstimateQuantities: {},
     items: [],
     packItems: [],
+    externalItems: [],
   };
 }
 
@@ -2600,6 +2682,7 @@ function createEstimateProject(name = "") {
     items: [],
     packItems: [],
     extraItems: [],
+    externalItems: [],
   };
 }
 
@@ -2782,6 +2865,10 @@ function convertEstimateToSelection(projectId) {
     qty,
   }));
   project.packItems = [];
+  project.externalItems = (estimate.externalItems || []).map((item) => createExternalEquipmentItem({
+    ...item,
+    sourceEstimateQty: item.qty,
+  }));
 
   state.selectionProjects.push(project);
   state.activeSelectionProjectId = project.id;
@@ -2907,7 +2994,7 @@ function calcProjectPrice(projectId, adjustments) {
 
   const packItems = (project.packItems || []).map((selection) => {
     const pack = getPack(selection.packId);
-    const unitPrice = pack?.price || 0;
+    const unitPrice = toPositiveInt(selection.unitPrice, pack?.price || 0);
     const lineTotal = unitPrice * selection.qty;
     return {
       scopeKey: `pack:${selection.packId}`,
@@ -2928,7 +3015,16 @@ function calcProjectPrice(projectId, adjustments) {
     lineTotal: entry.unitPrice * entry.qty,
   }));
 
-  const items = [...equipmentItems, ...packItems, ...extraItems];
+  const externalItems = (project.externalItems || []).map((entry) => ({
+    scopeKey: `external:${entry.id}`,
+    externalId: entry.id,
+    name: `外部調達: ${entry.name}${entry.supplier ? `（${entry.supplier}）` : ""}`,
+    qty: entry.qty,
+    unitPrice: entry.unitPrice,
+    lineTotal: entry.unitPrice * entry.qty,
+  }));
+
+  const items = [...equipmentItems, ...packItems, ...extraItems, ...externalItems];
 
   const subtotal = items.reduce((sum, entry) => sum + entry.lineTotal, 0);
 
@@ -3247,6 +3343,7 @@ function addPackSelection(packId) {
       id: `pack-selection-${Date.now()}-${pack.id}`,
       packId: pack.id,
       qty: 1,
+      unitPrice: pack.price,
     });
   }
 
@@ -3310,7 +3407,7 @@ function addEstimatePackSelection(packId) {
   if (existing) {
     existing.qty += 1;
   } else {
-    project.packItems.push({ id: `estimate-pack-selection-${Date.now()}-${pack.id}`, packId: pack.id, qty: 1 });
+    project.packItems.push({ id: `estimate-pack-selection-${Date.now()}-${pack.id}`, packId: pack.id, qty: 1, unitPrice: pack.price });
   }
   persistState();
   render();
@@ -3435,6 +3532,108 @@ function deleteEstimateExtraItem(extraId) {
   project.extraItems = project.extraItems.filter((item) => item.id !== extraId);
   persistState();
   render();
+}
+
+function addExternalEquipment(context) {
+  const project = context === "estimate" ? getActiveEstimateProject() : getActiveSelectionProject();
+  const editor = app.querySelector(`[data-external-editor="${context}"]`);
+  if (!project || !editor) {
+    return;
+  }
+
+  const name = String(editor.querySelector("[data-external-new-name]")?.value || "").trim();
+  if (!name) {
+    window.alert("在庫外機材の名称を入力してください。");
+    return;
+  }
+
+  project.externalItems = project.externalItems || [];
+  project.externalItems.push(createExternalEquipmentItem({
+    name,
+    supplier: editor.querySelector("[data-external-new-supplier]")?.value,
+    qty: editor.querySelector("[data-external-new-qty]")?.value,
+    unitPrice: editor.querySelector("[data-external-new-price]")?.value,
+    notes: editor.querySelector("[data-external-new-notes]")?.value,
+  }));
+  persistState();
+  render();
+}
+
+function updateExternalEquipmentField(context, itemId, field, value) {
+  const project = context === "estimate" ? getActiveEstimateProject() : getActiveSelectionProject();
+  const item = project?.externalItems?.find((entry) => entry.id === String(itemId));
+  if (!item || !["name", "supplier", "qty", "unitPrice", "notes"].includes(field)) {
+    return;
+  }
+  const nextValue = field === "qty"
+    ? Math.max(1, toPositiveInt(value, 1))
+    : field === "unitPrice"
+      ? toPositiveInt(value, 0)
+      : String(value || "").trim();
+  if (context === "selection" && field === "qty" && item.sourceEstimateQty > 0 && nextValue < item.sourceEstimateQty) {
+    if (!window.confirm(`見積もりでは ${item.sourceEstimateQty} 点です。数量を ${nextValue} 点へ減らしますか？`)) {
+      render();
+      return;
+    }
+  }
+  item[field] = nextValue;
+  persistState();
+  render();
+}
+
+function removeExternalEquipment(context, itemId) {
+  const project = context === "estimate" ? getActiveEstimateProject() : getActiveSelectionProject();
+  if (!project) {
+    return;
+  }
+  const item = (project.externalItems || []).find((entry) => entry.id === String(itemId));
+  if (context === "selection" && item?.sourceEstimateQty > 0 && !window.confirm(`見積もりから引き継いだ「${item.name}」を選定から外しますか？`)) {
+    return;
+  }
+  project.externalItems = (project.externalItems || []).filter((entry) => entry.id !== String(itemId));
+  persistState();
+  render();
+}
+
+function updateEstimateUnitPrice(kind, itemId, value) {
+  const project = getActiveEstimateProject();
+  if (!project) {
+    return;
+  }
+  const item = kind === "pack"
+    ? project.packItems.find((entry) => entry.packId === String(itemId))
+    : project.extraItems.find((entry) => entry.id === String(itemId));
+  if (!item) {
+    return;
+  }
+  item.unitPrice = toPositiveInt(value, 0);
+  persistState();
+  render();
+}
+
+function resetEstimateUnitPrice(kind, itemId) {
+  const project = getActiveEstimateProject();
+  if (!project) {
+    return;
+  }
+  if (kind === "pack") {
+    const item = project.packItems.find((entry) => entry.packId === String(itemId));
+    if (item) item.unitPrice = getPack(item.packId)?.price || 0;
+  } else {
+    const item = project.extraItems.find((entry) => entry.id === String(itemId));
+    const template = item ? getExtraFeeTemplate(item.extraFeeId) : null;
+    if (item) item.unitPrice = template?.unitPrice || 0;
+  }
+  persistState();
+  render();
+}
+
+function applyEstimateUnitPriceFromDOM(kind, itemId) {
+  const input = Array.from(app.querySelectorAll("[data-estimate-price-kind]"))
+    .find((entry) => entry.dataset.estimatePriceKind === kind && entry.dataset.estimatePriceId === String(itemId));
+  if (input) {
+    updateEstimateUnitPrice(kind, itemId, input.value);
+  }
 }
 
 function removePackSelectionUnit(packId) {
@@ -4317,9 +4516,15 @@ function checkoutFromForm() {
   });
 
   state.history = [...entries, ...state.history];
-  state.selectionProjects = state.selectionProjects.filter((entry) => entry.id !== project.id);
-  if (state.activeSelectionProjectId === project.id) {
-    state.activeSelectionProjectId = state.selectionProjects[0]?.id ?? null;
+  if ((project.externalItems || []).length > 0) {
+    project.items = [];
+    project.packItems = [];
+    project.sourceEstimateQuantities = {};
+  } else {
+    state.selectionProjects = state.selectionProjects.filter((entry) => entry.id !== project.id);
+    if (state.activeSelectionProjectId === project.id) {
+      state.activeSelectionProjectId = state.selectionProjects[0]?.id ?? null;
+    }
   }
   state.showCheckoutModal = false;
   state.checkoutForm = null;
@@ -4498,6 +4703,45 @@ function renderList() {
   `;
 }
 
+function renderExternalEquipmentEditor(project, context, { showHeader = true } = {}) {
+  const items = getProjectExternalItems(project);
+  const isEstimate = context === "estimate";
+  return `
+    <section class="external-equipment-editor ${showHeader ? "" : "external-equipment-editor-embedded"}" data-external-editor="${context}">
+      ${showHeader ? `<div class="external-equipment-head">
+        <div>
+          <h3>在庫外・レンタル機材</h3>
+          <p>自社在庫には含めず、外部から調達する機材として登録します。</p>
+        </div>
+        <span class="external-count">${items.length} 件</span>
+      </div>` : ""}
+      <div class="external-equipment-new">
+        <label><span>機材名</span><input class="text-input" data-external-new-name type="text" placeholder="例: 追加プロジェクター" /></label>
+        <label><span>調達先</span><input class="text-input" data-external-new-supplier type="text" placeholder="例: ○○レンタル" /></label>
+        <label><span>数量</span><input class="number-input" data-external-new-qty type="number" min="1" value="1" /></label>
+        <label><span>${isEstimate ? "見積単価" : "参考単価"}</span><input class="number-input" data-external-new-price type="number" min="0" value="0" /></label>
+        <label><span>メモ</span><input class="text-input" data-external-new-notes type="text" placeholder="型番・受取条件など" /></label>
+        <button class="secondary-button" data-action="add-external-equipment" data-context="${context}">追加</button>
+      </div>
+      ${items.length > 0 ? `
+        <div class="external-equipment-list">
+          ${items.map((item) => `
+            <article class="external-equipment-row ${item.sourceEstimateQty > 0 ? "estimate-linked-external" : ""}">
+              <span class="external-equipment-badge">${item.sourceEstimateQty > 0 ? "見積連携・外部調達" : "外部調達"}</span>
+              <label><span>機材名</span><input class="text-input" data-external-field="name" data-context="${context}" data-external-id="${escapeHTML(item.id)}" value="${escapeHTML(item.name)}" /></label>
+              <label><span>調達先</span><input class="text-input" data-external-field="supplier" data-context="${context}" data-external-id="${escapeHTML(item.id)}" value="${escapeHTML(item.supplier)}" placeholder="未定" /></label>
+              <label><span>数量</span><input class="number-input" data-external-field="qty" data-context="${context}" data-external-id="${escapeHTML(item.id)}" type="number" min="1" value="${item.qty}" /></label>
+              <label><span>単価</span><input class="number-input" data-external-field="unitPrice" data-context="${context}" data-external-id="${escapeHTML(item.id)}" type="number" min="0" value="${item.unitPrice}" /></label>
+              <label><span>メモ</span><input class="text-input" data-external-field="notes" data-context="${context}" data-external-id="${escapeHTML(item.id)}" value="${escapeHTML(item.notes)}" placeholder="-" /></label>
+              <button class="pill-action pill-action-danger" data-action="remove-external-equipment" data-context="${context}" data-external-id="${escapeHTML(item.id)}">削除</button>
+            </article>
+          `).join("")}
+        </div>
+      ` : ""}
+    </section>
+  `;
+}
+
 function renderSelected() {
   const project = getActiveSelectionProject();
   const filtered = getFilteredEquipment();
@@ -4529,7 +4773,7 @@ function renderSelected() {
               <article class="project-card ${state.activeSelectionProjectId === entry.id ? "active" : ""} ${entry.sourceEstimateId ? "estimate-linked-project" : ""} ${entryStockIssues.length > 0 ? "stock-issue-project" : ""}">
                 <button class="project-card-main" data-action="set-active-selection-project" data-project-id="${escapeHTML(entry.id)}">
                   <strong>${escapeHTML(entry.name)}</strong>
-                  <span>${totals.itemCount} 種類 / ${totals.qty} 点${entry.sourceEstimateId ? " ・ 見積連携" : ""}${entryStockIssues.length > 0 ? ` ・ 在庫不足 ${entryStockIssues.length}件` : ""}</span>
+                  <span>${totals.itemCount} 種類 / ${totals.qty} 点${totals.externalCount ? ` ・ 外部調達 ${totals.externalQty}点` : ""}${entry.sourceEstimateId ? " ・ 見積連携" : ""}${entryStockIssues.length > 0 ? ` ・ 在庫不足 ${entryStockIssues.length}件` : ""}</span>
                 </button>
                 <button class="asset-icon-button inline" data-action="delete-selection-project" data-project-id="${escapeHTML(entry.id)}" aria-label="現場を削除">×</button>
               </article>
@@ -4554,9 +4798,10 @@ function renderSelected() {
             ${project.sourceEstimateId ? `<p class="estimate-linked-label">見積もり「${escapeHTML(project.sourceEstimateName || project.name)}」から作成</p>` : ""}
           </div>
           <div class="selection-workspace-actions">
-            <span class="selection-project-summary">${projectTotals.itemCount} 種類 / ${projectTotals.qty} 点</span>
-            <button class="ghost-button" data-action="export-selection-pdf" data-project-id="${escapeHTML(project.id)}" ${project.items.length === 0 ? "disabled" : ""}>選定表PDF</button>
-            <button class="secondary-button" data-action="open-checkout-modal" ${(project.items.length === 0 || stockIssues.length > 0) ? "disabled" : ""}>${stockIssues.length > 0 ? "在庫不足のため確定不可" : "持ち出しを確定"}</button>
+            <span class="selection-project-summary">自社 ${projectTotals.qty} 点 / 外部 ${projectTotals.externalQty} 点</span>
+            <button class="ghost-button external-toggle-button ${state.selectionExternalOpen ? "active" : ""}" data-action="toggle-selection-external">${state.selectionExternalOpen ? "外部機材を閉じる" : `外部機材（${projectTotals.externalCount}）`}</button>
+            <button class="ghost-button" data-action="export-selection-pdf" data-project-id="${escapeHTML(project.id)}" ${(project.items.length === 0 && project.externalItems.length === 0) ? "disabled" : ""}>選定表PDF</button>
+            <button class="secondary-button" data-action="open-checkout-modal" ${(project.items.length === 0 || stockIssues.length > 0) ? "disabled" : ""}>${stockIssues.length > 0 ? "在庫不足のため確定不可" : project.items.length === 0 ? "自社在庫機材なし" : "持ち出しを確定"}</button>
           </div>
         </div>
 
@@ -4640,6 +4885,8 @@ function renderSelected() {
           </div>
         </div>
 
+        ${state.selectionExternalOpen ? renderExternalEquipmentEditor(project, "selection") : ""}
+
         ${(() => {
           const warnings = getDependencyWarnings(project.id);
           if (warnings.length === 0) return "";
@@ -4692,8 +4939,8 @@ function renderSelected() {
         ` : `
           <div class="empty-state selection-empty-state compact">
             <div class="empty-state-mark">+</div>
-            <h2>この現場の選定はまだ空です</h2>
-            <p>上の機材一覧から追加できます。</p>
+            <h2>${project.externalItems.length > 0 ? "自社在庫の選定はまだありません" : "この現場の選定はまだ空です"}</h2>
+            <p>${project.externalItems.length > 0 ? "在庫外機材は上の外部調達欄に登録されています。" : "上の機材一覧から追加できます。"}</p>
           </div>
         `}
       </section>
@@ -5236,7 +5483,7 @@ function renderReturnModal() {
 
 function renderEstimateCurrentSummary(project) {
   const calculation = calcProjectPrice(project.id, []);
-  const canConvert = (project.items || []).length > 0 || (project.packItems || []).length > 0;
+  const canConvert = (project.items || []).length > 0 || (project.packItems || []).length > 0 || (project.externalItems || []).length > 0;
   const stockIssues = getEstimateStockIssues(project);
 
   return `
@@ -5275,13 +5522,14 @@ function renderEstimateCurrentSummary(project) {
           }).join("")}
           ${(project.packItems || []).map((selection) => {
             const pack = getPack(selection.packId);
-            const unitPrice = pack?.price || 0;
+            const basePrice = pack?.price || 0;
+            const unitPrice = toPositiveInt(selection.unitPrice, basePrice);
             return `
               <article class="estimate-summary-row">
                 <div class="estimate-summary-item-main">
                   <span class="estimate-summary-type">セット</span>
                   <strong>${escapeHTML(pack?.name || "(不明)")}</strong>
-                  <span>${escapeHTML(formatPrice(unitPrice))} × ${selection.qty}</span>
+                  <span class="estimate-line-price"><span>単価</span><input class="number-input estimate-unit-price" data-estimate-price-kind="pack" data-estimate-price-id="${escapeHTML(selection.packId)}" type="number" min="0" value="${unitPrice}" /><small>基本 ${escapeHTML(formatPrice(basePrice))}</small></span>
                 </div>
                 <div class="estimate-summary-row-actions">
                   <strong>${escapeHTML(formatPrice(unitPrice * selection.qty))}</strong>
@@ -5289,26 +5537,43 @@ function renderEstimateCurrentSummary(project) {
                     <button class="pill-action" data-action="remove-estimate-pack-selection-unit" data-pack-id="${escapeHTML(selection.packId)}">-</button>
                     <span class="selected-qty">${selection.qty}</span>
                     <button class="pill-action" data-action="add-estimate-pack-selection" data-pack-id="${escapeHTML(selection.packId)}" ${canAddEstimatePackSelection(project.id, selection.packId) ? "" : "disabled"}>+</button>
+                    <button class="pill-action pill-action-edit" data-action="apply-estimate-unit-price" data-price-kind="pack" data-price-id="${escapeHTML(selection.packId)}">価格反映</button>
+                    <button class="pill-action" data-action="reset-estimate-unit-price" data-price-kind="pack" data-price-id="${escapeHTML(selection.packId)}">基本価格</button>
                     <button class="pill-action pill-action-danger" data-action="remove-estimate-pack-selection-all" data-pack-id="${escapeHTML(selection.packId)}">外す</button>
                   </div>
                 </div>
               </article>
             `;
           }).join("")}
-          ${(project.extraItems || []).map((item) => `
+          ${(project.extraItems || []).map((item) => {
+            const basePrice = getExtraFeeTemplate(item.extraFeeId)?.unitPrice ?? item.unitPrice;
+            return `
             <article class="estimate-summary-row">
               <div class="estimate-summary-item-main">
                 <span class="estimate-summary-type">${escapeHTML(item.category || "追加費用")}</span>
                 <strong>${escapeHTML(item.name)}</strong>
-                <span>${escapeHTML(formatPrice(item.unitPrice))} × ${item.qty}</span>
+                <span class="estimate-line-price"><span>単価</span><input class="number-input estimate-unit-price" data-estimate-price-kind="extra" data-estimate-price-id="${escapeHTML(item.id)}" type="number" min="0" value="${item.unitPrice}" /><small>基本 ${escapeHTML(formatPrice(basePrice))} × ${item.qty}</small></span>
               </div>
               <div class="estimate-summary-row-actions">
                 <strong>${escapeHTML(formatPrice(item.unitPrice * item.qty))}</strong>
                 ${item.extraFeeId ? `
-                  <button class="pill-action pill-action-danger" data-action="remove-estimate-extra-selection-all" data-template-id="${escapeHTML(item.extraFeeId)}">外す</button>
+                  <div class="action-cluster"><button class="pill-action pill-action-edit" data-action="apply-estimate-unit-price" data-price-kind="extra" data-price-id="${escapeHTML(item.id)}">価格反映</button><button class="pill-action" data-action="reset-estimate-unit-price" data-price-kind="extra" data-price-id="${escapeHTML(item.id)}">基本価格</button><button class="pill-action pill-action-danger" data-action="remove-estimate-extra-selection-all" data-template-id="${escapeHTML(item.extraFeeId)}">外す</button></div>
                 ` : `
                   <button class="pill-action pill-action-danger" data-action="delete-estimate-extra-item" data-extra-id="${escapeHTML(item.id)}">削除</button>
                 `}
+              </div>
+            </article>
+          `}).join("")}
+          ${(project.externalItems || []).map((item) => `
+            <article class="estimate-summary-row estimate-summary-row-external">
+              <div class="estimate-summary-item-main">
+                <span class="estimate-summary-type external-summary-type">外部調達</span>
+                <strong>${escapeHTML(item.name)}</strong>
+                <span>${escapeHTML(item.supplier || "調達先未定")} ・ ${escapeHTML(formatPrice(item.unitPrice))} × ${item.qty}</span>
+              </div>
+              <div class="estimate-summary-row-actions">
+                <strong>${escapeHTML(formatPrice(item.unitPrice * item.qty))}</strong>
+                <button class="pill-action pill-action-danger" data-action="remove-external-equipment" data-context="estimate" data-external-id="${escapeHTML(item.id)}">外す</button>
               </div>
             </article>
           `).join("")}
@@ -5334,7 +5599,7 @@ function renderEstimateCurrentSummary(project) {
       </div>
       <button class="ghost-button estimate-summary-price-button" data-action="open-price-calc-modal" data-project-id="${escapeHTML(project.id)}" ${calculation.items.length > 0 ? "" : "disabled"}>料金の詳細を確認</button>
       <button class="primary-button estimate-summary-convert-button" data-action="convert-estimate-to-selection" data-project-id="${escapeHTML(project.id)}" ${canConvert ? "" : "disabled"}>この内容で選定へ進む</button>
-      <p class="estimate-summary-footnote">機材と数量を引き継いだ選定案件を作成します。</p>
+      <p class="estimate-summary-footnote">自社機材と在庫外・レンタル機材を引き継いだ選定案件を作成します。</p>
     </aside>
   `;
 }
@@ -5349,6 +5614,7 @@ function renderEstimates() {
   const projectTotals = getEstimateProjectTotals(project);
   const packagesOpen = state.estimateSectionOpen.packages;
   const extrasOpen = state.estimateSectionOpen.extras;
+  const externalOpen = state.estimateSectionOpen.external;
 
   return `
     <section class="panel">
@@ -5369,7 +5635,7 @@ function renderEstimates() {
               <article class="project-card ${state.activeEstimateProjectId === entry.id ? "active" : ""}">
                 <button class="project-card-main" data-action="set-active-estimate-project" data-project-id="${escapeHTML(entry.id)}">
                   <strong>${escapeHTML(entry.name)}</strong>
-                  <span>機材 ${totals.qty} 点 / セット ${totals.packQty} 件 / 追加費用 ${totals.extraCount} 件</span>
+                  <span>自社機材 ${totals.qty} 点 / 外部調達 ${totals.externalQty} 点 / セット ${totals.packQty} 件 / 追加費用 ${totals.extraCount} 件</span>
                 </button>
                 <button class="asset-icon-button inline" data-action="delete-estimate-project" data-project-id="${escapeHTML(entry.id)}" aria-label="見積もりを削除">×</button>
               </article>
@@ -5392,7 +5658,7 @@ function renderEstimates() {
               <h2>${escapeHTML(project.name)}</h2>
             </div>
             <div class="selection-workspace-actions">
-              <span class="selection-project-summary">機材 ${projectTotals.qty} 点 / セット ${projectTotals.packQty} 件 / 追加費用 ${projectTotals.extraCount} 件</span>
+              <span class="selection-project-summary">自社 ${projectTotals.qty} 点 / 外部 ${projectTotals.externalQty} 点 / セット ${projectTotals.packQty} 件 / 追加費用 ${projectTotals.extraCount} 件</span>
             </div>
           </div>
 
@@ -5528,12 +5794,25 @@ function renderEstimates() {
             `}
           </section>
 
+          <section class="panel section-panel-inner estimate-subsection estimate-panel-external">
+            <div class="section-head">
+              <div>
+                <h2>在庫外・レンタル機材</h2>
+              </div>
+              <div class="section-head-actions">
+                <button class="mini-button" data-action="toggle-estimate-section" data-section="external">${externalOpen ? "畳む" : "開く"}</button>
+              </div>
+            </div>
+            ${externalOpen
+              ? renderExternalEquipmentEditor(project, "estimate", { showHeader: false })
+              : `<div class="estimate-collapsed-note">${projectTotals.externalCount} 件 / ${projectTotals.externalQty} 点を登録中</div>`}
+          </section>
+
           <div class="toolbar">
             <div class="search-wrap">
               <label class="sr-only" for="search-text">検索</label>
               <input id="search-text" class="text-input" type="text" value="${escapeHTML(state.searchText)}" placeholder="メーカー・機材名・メモ・所有で検索" />
             </div>
-            <button class="ghost-button" data-action="create-estimate-project">別見積もりを追加</button>
           </div>
 
           ${renderEquipmentFilterPanel(manufacturerOptions, genreOptions, typeOptions, ownershipNames)}
@@ -6051,6 +6330,10 @@ app.addEventListener("click", (event) => {
         render();
       }
       return;
+    case "toggle-selection-external":
+      state.selectionExternalOpen = !state.selectionExternalOpen;
+      render();
+      return;
     case "edit-page-title":
       editPageTitle();
       return;
@@ -6260,6 +6543,18 @@ app.addEventListener("click", (event) => {
     case "delete-estimate-extra-item":
       deleteEstimateExtraItem(target.dataset.extraId);
       return;
+    case "add-external-equipment":
+      addExternalEquipment(target.dataset.context);
+      return;
+    case "remove-external-equipment":
+      removeExternalEquipment(target.dataset.context, target.dataset.externalId);
+      return;
+    case "reset-estimate-unit-price":
+      resetEstimateUnitPrice(target.dataset.priceKind, target.dataset.priceId);
+      return;
+    case "apply-estimate-unit-price":
+      applyEstimateUnitPriceFromDOM(target.dataset.priceKind, target.dataset.priceId);
+      return;
     case "return-equipment":
       openReturnModal(target.dataset.historyId);
       return;
@@ -6352,6 +6647,21 @@ app.addEventListener("keydown", (event) => {
 });
 
 app.addEventListener("change", (event) => {
+  if (event.target.matches("[data-estimate-price-kind]")) {
+    updateEstimateUnitPrice(event.target.dataset.estimatePriceKind, event.target.dataset.estimatePriceId, event.target.value);
+    return;
+  }
+
+  if (event.target.matches("[data-external-field]")) {
+    updateExternalEquipmentField(
+      event.target.dataset.context,
+      event.target.dataset.externalId,
+      event.target.dataset.externalField,
+      event.target.value
+    );
+    return;
+  }
+
   if (event.target.id === "add-net-price") {
     syncAddFormFromDOM();
     render();
