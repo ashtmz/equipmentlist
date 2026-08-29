@@ -824,6 +824,7 @@ const state = {
   filterType: "",
   filterOwnership: "",
   equipmentSort: "default",
+  equipmentSortDirection: "asc",
   addForm: createAddForm(),
   packForm: createPackForm(),
   packFilterKeyword: "",
@@ -1835,6 +1836,52 @@ function exportEstimatePdf(projectId = state.activeEstimateProjectId) {
   });
 }
 
+function exportEquipmentListPdf() {
+  const direction = state.equipmentSortDirection === "desc" ? "desc" : "asc";
+  const items = sortEquipment(state.equipment, "default", direction);
+  const totalStock = items.reduce((sum, item) => sum + toPositiveInt(item.stock, 0), 0);
+  const totalAvailable = items.reduce((sum, item) => sum + getAvailable(item.id), 0);
+  const directionLabel = direction === "desc" ? "降順" : "昇順";
+  const sections = [
+    renderPrintSection(
+      "機材サマリー",
+      renderPrintSummary([
+        { label: "登録項目", value: `${items.length} 件` },
+        { label: "在庫総数", value: `${totalStock} 点` },
+        { label: "現在残数", value: `${totalAvailable} 点` },
+        { label: "並び順", value: `標準・${directionLabel}` },
+      ], true)
+    ),
+    renderPrintSection(
+      "機材一覧",
+      renderPrintTable(
+        ["ジャンル", "種類", "メーカー", "機材名", "在庫", "現在残数", "所有", "価格", "メモ"],
+        items.map((item) => [
+          escapeHTML(formatTypesSummary(item.genres || []) || "-"),
+          escapeHTML(formatTypesSummary(item.types || []) || "-"),
+          escapeHTML(item.manufacturer || "-"),
+          escapeHTML(item.name || "(名称未設定)"),
+          escapeHTML(String(item.stock ?? 0)),
+          escapeHTML(String(getAvailable(item.id))),
+          escapeHTML(formatOwnershipSummary(item.ownerships || []) || "-"),
+          escapeHTML((item.price > 0 || (item.isNetPrice && item.priceLower > 0))
+            ? `${formatPrice(item.price)}${item.isNetPrice ? ` / ${formatPrice(item.priceLower)}` : ""}`
+            : "-"),
+          escapeHTML(item.notes || "-"),
+        ]),
+        "登録機材がありません。"
+      ),
+      `ジャンル（音響 → 映像 → 写真 → 照明）→ 種類名 → 機材名の${directionLabel}`
+    ),
+  ];
+
+  openPrintDocument({
+    title: `${state.appSettings.pageTitle} 機材一覧`,
+    subtitle: `保存時のファイル名目安: ${sanitizeFileName(`${state.appSettings.pageTitle}_機材一覧`)}.pdf`,
+    sections,
+  });
+}
+
 function exportSelectionPdf(projectId = state.activeSelectionProjectId) {
   const project = getSelectionProject(projectId);
   if (!project) {
@@ -2368,33 +2415,33 @@ function getRegistrationValue(item) {
   return Number.isFinite(timestamp) ? timestamp : toPositiveInt(item.id, 0);
 }
 
-function sortEquipment(items, sortMode = "default") {
+function sortEquipment(items, sortMode = "default", direction = "asc") {
+  const directionMultiplier = direction === "desc" ? -1 : 1;
   return [...items].sort((a, b) => {
+    let comparison = 0;
     if (sortMode === "name") {
-      return compareOptionalText(a.name, b.name)
+      comparison = compareOptionalText(a.name, b.name)
+        || compareOptionalText(a.manufacturer, b.manufacturer)
+        || a.id - b.id;
+    } else if (sortMode === "registered") {
+      comparison = getRegistrationValue(a) - getRegistrationValue(b)
+        || compareOptionalText(a.name, b.name);
+    } else if (sortMode === "stock") {
+      comparison = getAvailable(a.id) - getAvailable(b.id)
+        || a.stock - b.stock
+        || compareOptionalText(a.name, b.name);
+    } else {
+      const aGenre = getPrimarySortedValue(a.genres, compareGenres);
+      const bGenre = getPrimarySortedValue(b.genres, compareGenres);
+      const aType = getPrimarySortedValue(a.types);
+      const bType = getPrimarySortedValue(b.types);
+      comparison = compareOptionalText(aGenre, bGenre, compareGenres)
+        || compareOptionalText(aType, bType)
+        || compareOptionalText(a.name, b.name)
         || compareOptionalText(a.manufacturer, b.manufacturer)
         || a.id - b.id;
     }
-
-    if (sortMode === "registered") {
-      return getRegistrationValue(b) - getRegistrationValue(a)
-        || compareOptionalText(a.name, b.name);
-    }
-
-    if (sortMode === "stock") {
-      return getAvailable(b.id) - getAvailable(a.id)
-        || b.stock - a.stock
-        || compareOptionalText(a.name, b.name);
-    }
-
-    const aGenre = getPrimarySortedValue(a.genres, compareGenres);
-    const bGenre = getPrimarySortedValue(b.genres, compareGenres);
-    const aType = getPrimarySortedValue(a.types);
-    const bType = getPrimarySortedValue(b.types);
-    return compareOptionalText(aGenre, bGenre, compareGenres)
-      || compareOptionalText(aType, bType)
-      || getRegistrationValue(a) - getRegistrationValue(b)
-      || a.id - b.id;
+    return comparison * directionMultiplier;
   });
 }
 
@@ -3177,8 +3224,8 @@ function getLinkedFilterOptions(fieldName) {
   return [];
 }
 
-function getFilteredEquipment(sortMode = "default") {
-  return sortEquipment(getEquipmentByFilters(), sortMode);
+function getFilteredEquipment(sortMode = "default", direction = "asc") {
+  return sortEquipment(getEquipmentByFilters(), sortMode, direction);
 }
 
 function getPackFilteredEquipment() {
@@ -4559,7 +4606,7 @@ function renderEquipmentFilterPanel(manufacturerOptions, genreOptions, typeOptio
 }
 
 function renderList() {
-  const filtered = getFilteredEquipment(state.equipmentSort);
+  const filtered = getFilteredEquipment(state.equipmentSort, state.equipmentSortDirection);
   const manufacturerOptions = getLinkedFilterOptions("manufacturer");
   const ownershipNames = getLinkedFilterOptions("ownership");
   const genreOptions = getLinkedFilterOptions("genre");
@@ -4573,7 +4620,10 @@ function renderList() {
         <div>
           <h2>機材一覧</h2>
         </div>
-        <button class="primary-button" data-action="open-add-modal">機材を追加</button>
+        <div class="section-head-actions">
+          <button class="ghost-button" data-action="export-equipment-list-pdf" ${state.equipment.length === 0 ? "disabled" : ""}>機材一覧PDF</button>
+          <button class="primary-button" data-action="open-add-modal">機材を追加</button>
+        </div>
       </div>
       <div class="stats-grid">
         <article class="stat-card stat-card-registered">
@@ -4610,6 +4660,10 @@ function renderList() {
             <option value="name"${state.equipmentSort === "name" ? " selected" : ""}>名前</option>
             <option value="registered"${state.equipmentSort === "registered" ? " selected" : ""}>登録日</option>
             <option value="stock"${state.equipmentSort === "stock" ? " selected" : ""}>在庫状況</option>
+          </select>
+          <select id="equipment-sort-direction" class="select select-compact sort-direction-select" aria-label="並び順">
+            <option value="asc"${state.equipmentSortDirection === "asc" ? " selected" : ""}>昇順</option>
+            <option value="desc"${state.equipmentSortDirection === "desc" ? " selected" : ""}>降順</option>
           </select>
         </label>
       </div>
@@ -6222,7 +6276,7 @@ function render() {
           <div class="hero-corner-actions">
             <button class="mini-button" data-action="export-data">書き出し</button>
             <button class="mini-button" data-action="import-data">読み込み</button>
-            <button class="mini-button" data-action="edit-page-title" aria-label="タイトル設定">設定</button>
+            <button class="mini-button title-edit-button" data-action="edit-page-title" aria-label="ページタイトルを変更" title="ページタイトルを変更">✏️</button>
           </div>
         </div>
       </header>
@@ -6339,6 +6393,9 @@ app.addEventListener("click", (event) => {
       return;
     case "export-data":
       exportAppData();
+      return;
+    case "export-equipment-list-pdf":
+      exportEquipmentListPdf();
       return;
     case "export-estimate-pdf":
       exportEstimatePdf(target.dataset.projectId);
@@ -6746,6 +6803,10 @@ app.addEventListener("change", (event) => {
       return;
     case "equipment-sort":
       state.equipmentSort = event.target.value;
+      render();
+      return;
+    case "equipment-sort-direction":
+      state.equipmentSortDirection = event.target.value === "desc" ? "desc" : "asc";
       render();
       return;
     default:

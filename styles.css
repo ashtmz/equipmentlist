@@ -3285,6 +3285,14 @@ a:focus-visible {
   font-size: .78rem;
 }
 
+.equipment-sort-control #equipment-sort {
+  min-width: 210px;
+}
+
+.equipment-sort-control .sort-direction-select {
+  min-width: 76px;
+}
+
 @media (max-width: 780px) {
   .inventory-page > .page-section-head {
     margin: 0 0 14px;
@@ -3304,6 +3312,16 @@ a:focus-visible {
   .stat-icon svg {
     width: 16px;
     height: 16px;
+  }
+
+  .equipment-sort-control {
+    width: 100%;
+    white-space: normal;
+  }
+
+  .equipment-sort-control #equipment-sort {
+    flex: 1 1 190px;
+    min-width: 0;
   }
 }
 
