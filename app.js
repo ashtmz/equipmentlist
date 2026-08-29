@@ -114,6 +114,7 @@ function normalizeEquipment(item, index) {
 
   return {
     id: toPositiveInt(item?.id, index + 1),
+    createdAt: String(item?.createdAt ?? "").trim(),
     manufacturer,
     name,
     genres,
@@ -795,6 +796,7 @@ const state = {
   filterGenre: "",
   filterType: "",
   filterOwnership: "",
+  equipmentSort: "default",
   addForm: createAddForm(),
   packForm: createPackForm(),
   packFilterKeyword: "",
@@ -2254,15 +2256,75 @@ function getExtraFeeTemplate(templateId) {
 }
 
 function getOwnershipNames() {
-  return [...new Set(state.equipment.flatMap((item) => item.ownerships.map((entry) => entry.name)).filter(Boolean))];
+  return [...new Set(state.equipment.flatMap((item) => item.ownerships.map((entry) => entry.name)).filter(Boolean))].sort(compareText);
 }
 
 function getManufacturerOptions() {
   return [...new Set(state.equipment.map((item) => item.manufacturer).filter(Boolean))].sort(compareText);
 }
 
+const japaneseCollator = new Intl.Collator("ja", { numeric: true, sensitivity: "base" });
+const GENRE_DISPLAY_ORDER = ["音響", "映像", "写真", "照明"];
+
 function compareText(a, b) {
-  return String(a || "").localeCompare(String(b || ""), "ja");
+  return japaneseCollator.compare(String(a || ""), String(b || ""));
+}
+
+function getGenreDisplayRank(value) {
+  const text = String(value || "").trim();
+  const rank = GENRE_DISPLAY_ORDER.findIndex((genre) => text.startsWith(genre));
+  return rank === -1 ? GENRE_DISPLAY_ORDER.length : rank;
+}
+
+function compareGenres(a, b) {
+  return getGenreDisplayRank(a) - getGenreDisplayRank(b) || compareText(a, b);
+}
+
+function compareOptionalText(a, b, comparator = compareText) {
+  const aText = String(a || "").trim();
+  const bText = String(b || "").trim();
+  if (!aText && bText) return 1;
+  if (aText && !bText) return -1;
+  return comparator(aText, bText);
+}
+
+function getPrimarySortedValue(values, comparator = compareText) {
+  return [...(values || [])].filter(Boolean).sort(comparator)[0] || "";
+}
+
+function getRegistrationValue(item) {
+  const timestamp = Date.parse(item.createdAt || "");
+  return Number.isFinite(timestamp) ? timestamp : toPositiveInt(item.id, 0);
+}
+
+function sortEquipment(items, sortMode = "default") {
+  return [...items].sort((a, b) => {
+    if (sortMode === "name") {
+      return compareOptionalText(a.name, b.name)
+        || compareOptionalText(a.manufacturer, b.manufacturer)
+        || a.id - b.id;
+    }
+
+    if (sortMode === "registered") {
+      return getRegistrationValue(b) - getRegistrationValue(a)
+        || compareOptionalText(a.name, b.name);
+    }
+
+    if (sortMode === "stock") {
+      return getAvailable(b.id) - getAvailable(a.id)
+        || b.stock - a.stock
+        || compareOptionalText(a.name, b.name);
+    }
+
+    const aGenre = getPrimarySortedValue(a.genres, compareGenres);
+    const bGenre = getPrimarySortedValue(b.genres, compareGenres);
+    const aType = getPrimarySortedValue(a.types);
+    const bType = getPrimarySortedValue(b.types);
+    return compareOptionalText(aGenre, bGenre, compareGenres)
+      || compareOptionalText(aType, bType)
+      || getRegistrationValue(a) - getRegistrationValue(b)
+      || a.id - b.id;
+  });
 }
 
 function getFieldOptions(fieldName) {
@@ -2271,7 +2333,8 @@ function getFieldOptions(fieldName) {
     : fieldName === "genres"
       ? state.equipment.flatMap((item) => item.genres || [])
     : state.equipment.map((item) => String(item[fieldName] || "").trim());
-  return [...new Set(values.map((item) => String(item || "").trim()).filter(Boolean))].sort(compareText);
+  return [...new Set(values.map((item) => String(item || "").trim()).filter(Boolean))]
+    .sort(fieldName === "genres" ? compareGenres : compareText);
 }
 
 function getCheckedOutQty(equipId) {
@@ -3004,7 +3067,7 @@ function getLinkedFilterOptions(fieldName) {
   }
 
   if (fieldName === "genre") {
-    return [...new Set(baseItems.flatMap((item) => item.genres || []).map((entry) => String(entry || "").trim()).filter(Boolean))].sort(compareText);
+    return [...new Set(baseItems.flatMap((item) => item.genres || []).map((entry) => String(entry || "").trim()).filter(Boolean))].sort(compareGenres);
   }
 
   if (fieldName === "type") {
@@ -3018,8 +3081,8 @@ function getLinkedFilterOptions(fieldName) {
   return [];
 }
 
-function getFilteredEquipment() {
-  return getEquipmentByFilters();
+function getFilteredEquipment(sortMode = "default") {
+  return sortEquipment(getEquipmentByFilters(), sortMode);
 }
 
 function getPackFilteredEquipment() {
@@ -3030,7 +3093,7 @@ function getPackFilteredEquipment() {
     type: state.packFilterType,
     ownership: state.packFilterOwnership,
   };
-  return state.equipment.filter((item) => matchesEquipmentFilters(item, filters));
+  return sortEquipment(state.equipment.filter((item) => matchesEquipmentFilters(item, filters)));
 }
 
 function clearPackFilters() {
@@ -4093,6 +4156,9 @@ function saveEquipmentFromForm() {
 
   const nextItem = {
     id: state.editingEquipmentId ?? state.nextId,
+    createdAt: state.editingEquipmentId
+      ? getEquipment(state.editingEquipmentId)?.createdAt || ""
+      : new Date().toISOString(),
     manufacturer: state.addForm.manufacturer.trim(),
     name: state.addForm.name.trim(),
     genres: [...new Set((state.addForm.genres || []).map((entry) => String(entry).trim()).filter(Boolean))],
@@ -4266,10 +4332,6 @@ function checkoutFromForm() {
 function renderEquipmentFilterPanel(manufacturerOptions, genreOptions, typeOptions, ownershipNames) {
   return `
     <div class="filter-panel">
-      <select id="filter-manufacturer" class="select">
-        <option value="">全メーカー</option>
-        ${manufacturerOptions.map((option) => `<option value="${escapeHTML(option)}"${state.filterManufacturer === option ? " selected" : ""}>${escapeHTML(option)}</option>`).join("")}
-      </select>
       <select id="filter-genre" class="select">
         <option value="">全ジャンル</option>
         ${genreOptions.map((option) => `<option value="${escapeHTML(option)}"${state.filterGenre === option ? " selected" : ""}>${escapeHTML(option)}</option>`).join("")}
@@ -4277,6 +4339,10 @@ function renderEquipmentFilterPanel(manufacturerOptions, genreOptions, typeOptio
       <select id="filter-type" class="select">
         <option value="">全種類</option>
         ${typeOptions.map((option) => `<option value="${escapeHTML(option)}"${state.filterType === option ? " selected" : ""}>${escapeHTML(option)}</option>`).join("")}
+      </select>
+      <select id="filter-manufacturer" class="select">
+        <option value="">全メーカー</option>
+        ${manufacturerOptions.map((option) => `<option value="${escapeHTML(option)}"${state.filterManufacturer === option ? " selected" : ""}>${escapeHTML(option)}</option>`).join("")}
       </select>
       <select id="filter-ownership" class="select">
         <option value="">全所有</option>
@@ -4288,7 +4354,7 @@ function renderEquipmentFilterPanel(manufacturerOptions, genreOptions, typeOptio
 }
 
 function renderList() {
-  const filtered = getFilteredEquipment();
+  const filtered = getFilteredEquipment(state.equipmentSort);
   const manufacturerOptions = getLinkedFilterOptions("manufacturer");
   const ownershipNames = getLinkedFilterOptions("ownership");
   const genreOptions = getLinkedFilterOptions("genre");
@@ -4305,17 +4371,17 @@ function renderList() {
         <button class="primary-button" data-action="open-add-modal">機材を追加</button>
       </div>
       <div class="stats-grid">
-        <article class="stat-card">
-          <p class="stat-label">登録機材</p>
-          <p class="stat-value">${stats.totalItems}</p>
+        <article class="stat-card stat-card-registered">
+          <span class="stat-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 7.5h16v12H4zM7 4.5h10v3H7zM8 12h8M8 16h5"/></svg></span>
+          <div><p class="stat-label">登録機材</p><p class="stat-value">${stats.totalItems}</p></div>
         </article>
-        <article class="stat-card">
-          <p class="stat-label">今すぐ使える在庫</p>
-          <p class="stat-value">${stats.availableNow}</p>
+        <article class="stat-card stat-card-available">
+          <span class="stat-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 12.5l4 4 10-10"/></svg></span>
+          <div><p class="stat-label">今すぐ使える在庫</p><p class="stat-value">${stats.availableNow}</p></div>
         </article>
-        <article class="stat-card">
-          <p class="stat-label">持ち出し中</p>
-          <p class="stat-value">${stats.activeCheckoutCount}</p>
+        <article class="stat-card stat-card-checkedout">
+          <span class="stat-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 12h14M14 7l5 5-5 5"/></svg></span>
+          <div><p class="stat-label">持ち出し中</p><p class="stat-value">${stats.activeCheckoutCount}</p></div>
         </article>
       </div>
 
@@ -4332,6 +4398,15 @@ function renderList() {
 
       <div class="muted-row">
         <span>${filtered.length} 件の機材</span>
+        <label class="equipment-sort-control" for="equipment-sort">
+          <span>並べ替え</span>
+          <select id="equipment-sort" class="select select-compact">
+            <option value="default"${state.equipmentSort === "default" ? " selected" : ""}>標準</option>
+            <option value="name"${state.equipmentSort === "name" ? " selected" : ""}>名前</option>
+            <option value="registered"${state.equipmentSort === "registered" ? " selected" : ""}>登録日</option>
+            <option value="stock"${state.equipmentSort === "stock" ? " selected" : ""}>在庫状況</option>
+          </select>
+        </label>
       </div>
 
       ${filtered.length > 0 ? `
@@ -5525,7 +5600,7 @@ function renderPackModal() {
   const isEditing = state.editingPackId !== null;
   const filteredEquipment = getPackFilteredEquipment();
   const manufacturerOptions = [...new Set(state.equipment.map((item) => item.manufacturer).filter(Boolean))].sort(compareText);
-  const genreOptions = [...new Set(state.equipment.flatMap((item) => item.genres || []).filter(Boolean))].sort(compareText);
+  const genreOptions = [...new Set(state.equipment.flatMap((item) => item.genres || []).filter(Boolean))].sort(compareGenres);
   const typeOptions = [...new Set(state.equipment.flatMap((item) => item.types || []).filter(Boolean))].sort(compareText);
   const ownershipOptions = [...new Set(state.equipment.flatMap((item) => item.ownerships.map((entry) => entry.name)).filter(Boolean))].sort(compareText);
 
@@ -5571,9 +5646,9 @@ function renderPackModal() {
                 <input id="pack-filter-keyword" class="text-input" type="text" value="${escapeHTML(state.packFilterKeyword)}" placeholder="メーカー・機材名・メモ・所有で検索" />
               </div>
               <div class="pack-filter-grid">
-                <select id="pack-filter-manufacturer" class="select"><option value="">全メーカー</option>${manufacturerOptions.map((entry) => `<option value="${escapeHTML(entry)}"${state.packFilterManufacturer === entry ? " selected" : ""}>${escapeHTML(entry)}</option>`).join("")}</select>
                 <select id="pack-filter-genre" class="select"><option value="">全ジャンル</option>${genreOptions.map((entry) => `<option value="${escapeHTML(entry)}"${state.packFilterGenre === entry ? " selected" : ""}>${escapeHTML(entry)}</option>`).join("")}</select>
                 <select id="pack-filter-type" class="select"><option value="">全種類</option>${typeOptions.map((entry) => `<option value="${escapeHTML(entry)}"${state.packFilterType === entry ? " selected" : ""}>${escapeHTML(entry)}</option>`).join("")}</select>
+                <select id="pack-filter-manufacturer" class="select"><option value="">全メーカー</option>${manufacturerOptions.map((entry) => `<option value="${escapeHTML(entry)}"${state.packFilterManufacturer === entry ? " selected" : ""}>${escapeHTML(entry)}</option>`).join("")}</select>
                 <select id="pack-filter-ownership" class="select"><option value="">全所有</option>${ownershipOptions.map((entry) => `<option value="${escapeHTML(entry)}"${state.packFilterOwnership === entry ? " selected" : ""}>${escapeHTML(entry)}</option>`).join("")}</select>
                 <button class="danger-button" data-action="clear-pack-filters">条件をクリア</button>
               </div>
@@ -6357,6 +6432,10 @@ app.addEventListener("change", (event) => {
       return;
     case "filter-ownership":
       state.filterOwnership = event.target.value;
+      render();
+      return;
+    case "equipment-sort":
+      state.equipmentSort = event.target.value;
       render();
       return;
     default:
