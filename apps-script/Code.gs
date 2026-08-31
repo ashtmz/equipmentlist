@@ -1,12 +1,19 @@
 const SPREADSHEET_ID = "";
 const SHEET_NAME = "shared_state";
 const CHUNK_SIZE = 40000;
+const REVISION_CACHE_KEY = "shared_state_revision_v1";
+const REVISION_CACHE_TTL_SEC = 120;
+const WRITE_LOCK_WAIT_MS = 20000;
 
 function doGet(e) {
   const action = String(e?.parameter?.action || "getState").trim();
 
   if (action === "getState") {
     return respond_(e, readState_());
+  }
+
+  if (action === "getRevision") {
+    return respond_(e, readRevision_());
   }
 
   return respond_(e, {
@@ -27,13 +34,20 @@ function doPost(e) {
       })).setMimeType(ContentService.MimeType.JSON);
     }
 
-    const parsed = JSON.parse(payloadText);
-    const revision = writeState_(parsed);
+    try {
+      const parsed = JSON.parse(payloadText);
+      const revision = writeState_(parsed);
 
-    return ContentService.createTextOutput(JSON.stringify({
-      ok: true,
-      revision: revision,
-    })).setMimeType(ContentService.MimeType.JSON);
+      return ContentService.createTextOutput(JSON.stringify({
+        ok: true,
+        revision: revision,
+      })).setMimeType(ContentService.MimeType.JSON);
+    } catch (error) {
+      return ContentService.createTextOutput(JSON.stringify({
+        ok: false,
+        error: String(error && error.message ? error.message : error),
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
   }
 
   return ContentService.createTextOutput(JSON.stringify({
@@ -79,6 +93,73 @@ function getStateSheet_() {
   return sheet;
 }
 
+function getRevisionCache_() {
+  try {
+    return CacheService.getScriptCache();
+  } catch (error) {
+    return null;
+  }
+}
+
+function putRevisionCache_(payload) {
+  const cache = getRevisionCache_();
+  if (!cache) {
+    return;
+  }
+
+  try {
+    cache.put(REVISION_CACHE_KEY, JSON.stringify(payload), REVISION_CACHE_TTL_SEC);
+  } catch (error) {
+    // キャッシュ書き込み失敗は致命的ではないので無視する
+  }
+}
+
+/**
+ * ポーリング用の軽量応答。
+ * 状態本体を読まずリビジョンだけ返すので、実行時間と転送量を大きく節約できる。
+ */
+function readRevision_() {
+  const cache = getRevisionCache_();
+
+  if (cache) {
+    const cached = cache.get(REVISION_CACHE_KEY);
+    if (cached) {
+      try {
+        const parsed = JSON.parse(cached);
+        return {
+          ok: true,
+          hasState: Boolean(parsed.hasState),
+          updatedAt: String(parsed.updatedAt || ""),
+          revision: String(parsed.revision || ""),
+          cached: true,
+        };
+      } catch (error) {
+        // 壊れたキャッシュはシート読み込みにフォールバックする
+      }
+    }
+  }
+
+  const sheet = getStateSheet_();
+  const lastRow = sheet.getLastRow();
+
+  if (lastRow <= 1) {
+    const empty = { hasState: false, updatedAt: "", revision: "" };
+    putRevisionCache_(empty);
+    return Object.assign({ ok: true }, empty);
+  }
+
+  const row = sheet.getRange(2, 3, 1, 2).getValues()[0];
+  const updatedAt = String(row[0] || "");
+  const payload = {
+    hasState: true,
+    updatedAt: updatedAt,
+    revision: String(row[1] || updatedAt || ""),
+  };
+
+  putRevisionCache_(payload);
+  return Object.assign({ ok: true }, payload);
+}
+
 function readState_() {
   const sheet = getStateSheet_();
   const lastRow = sheet.getLastRow();
@@ -111,6 +192,20 @@ function readState_() {
 }
 
 function writeState_(state) {
+  const lock = LockService.getScriptLock();
+
+  if (!lock.tryLock(WRITE_LOCK_WAIT_MS)) {
+    throw new Error("Another save is in progress. Please retry.");
+  }
+
+  try {
+    return writeStateLocked_(state);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function writeStateLocked_(state) {
   const sheet = getStateSheet_();
   const revision = new Date().toISOString();
   const serialized = JSON.stringify({
@@ -135,6 +230,13 @@ function writeState_(state) {
       chunks.map((chunk, index) => [index + 1, chunk, revision, revision])
     );
   }
+
+  SpreadsheetApp.flush();
+  putRevisionCache_({
+    hasState: chunks.length > 0,
+    updatedAt: revision,
+    revision: revision,
+  });
 
   return revision;
 }

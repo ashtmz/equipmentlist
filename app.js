@@ -978,14 +978,14 @@ function buildJSONPUrl(params = {}) {
   return url.toString();
 }
 
-function fetchRemoteStateJSONP() {
+function requestRemoteJSONP(action, timeoutMs = 15000) {
   return new Promise((resolve, reject) => {
     const callbackName = `__equipmentSyncCallback_${Date.now()}_${Math.random().toString(16).slice(2)}`;
     const script = document.createElement("script");
     const timeoutId = window.setTimeout(() => {
       cleanup();
       reject(new Error("Remote request timed out"));
-    }, 15000);
+    }, timeoutMs);
 
     function cleanup() {
       window.clearTimeout(timeoutId);
@@ -1004,12 +1004,45 @@ function fetchRemoteStateJSONP() {
     };
 
     script.src = buildJSONPUrl({
-      action: "getState",
+      action: action,
       callback: callbackName,
       _: Date.now(),
     });
     document.head.appendChild(script);
   });
+}
+
+function fetchRemoteStateJSONP() {
+  return requestRemoteJSONP("getState");
+}
+
+// リビジョンだけを取りに行く軽量リクエスト。
+// 変化がなければ状態本体を取得しないので、Apps Script の実行時間と転送量を節約できる。
+function fetchRemoteRevisionJSONP() {
+  return requestRemoteJSONP("getRevision", 8000);
+}
+
+async function hasRemoteStateChanged() {
+  if (!state.sync.revision) {
+    return true;
+  }
+
+  try {
+    const response = await fetchRemoteRevisionJSONP();
+    if (!response?.ok) {
+      return true;
+    }
+
+    if (!response.hasState) {
+      return true;
+    }
+
+    const revision = String(response.revision || "");
+    return !revision || revision !== state.sync.revision;
+  } catch (error) {
+    // リビジョン確認に失敗したときは、従来どおり本体取得へフォールバックする
+    return true;
+  }
 }
 
 async function postRemoteSharedState(snapshot) {
@@ -1028,6 +1061,36 @@ async function postRemoteSharedState(snapshot) {
   });
 }
 
+function delayMs(ms) {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, ms);
+  });
+}
+
+// 保存は no-cors で投げていて成否が読めないため、
+// リビジョンが進んだかどうかで保存の成立を確認する。
+async function waitForRemoteSaveAccepted(baselineRevision, attempts = 3, intervalMs = 1000) {
+  for (let index = 0; index < attempts; index += 1) {
+    await delayMs(intervalMs);
+
+    try {
+      const response = await fetchRemoteRevisionJSONP();
+      if (!response?.ok) {
+        continue;
+      }
+
+      const revision = String(response.revision || "");
+      if (revision && revision !== baselineRevision) {
+        return true;
+      }
+    } catch (error) {
+      // 次の試行へ
+    }
+  }
+
+  return false;
+}
+
 async function refreshRemoteState(options = {}) {
   if (!isRemoteStoreEnabled()) {
     return false;
@@ -1042,6 +1105,12 @@ async function refreshRemoteState(options = {}) {
   }
 
   try {
+    if (!options.force && !(await hasRemoteStateChanged())) {
+      state.sync.loading = false;
+      state.sync.error = "";
+      return false;
+    }
+
     if (!options.silent) {
       state.sync.loading = true;
       render();
@@ -1160,11 +1229,24 @@ async function flushRemoteSync() {
       }
     }
 
+    const baselineRevision = state.sync.revision;
     await postRemoteSharedState(localSnapshot);
+
+    let accepted = await waitForRemoteSaveAccepted(baselineRevision);
+    if (!accepted) {
+      // 書き込みロックの競合などで保存が落ちた可能性があるため、一度だけ再送する
+      await postRemoteSharedState(localSnapshot);
+      accepted = await waitForRemoteSaveAccepted(baselineRevision);
+    }
+
     state.sync.saving = false;
-    window.setTimeout(() => {
+    if (accepted) {
+      state.sync.error = "";
       refreshRemoteState({ silent: true });
-    }, 1200);
+    } else {
+      // pendingRemote は立てたままにして、次の保存操作でまとめて再送されるようにする
+      state.sync.error = "共有保存を確認できませんでした";
+    }
     render();
   } catch (error) {
     state.sync.saving = false;
